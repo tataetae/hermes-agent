@@ -1,5 +1,13 @@
 # P24 Tipak brush table: design-to-fabrication pilot
 
+## 25 September tensioner source re-export and physical-fit trial
+
+The saved six-body P24-BT-421 tensioner source was reopened and rebuilt in an isolated owned native session. Five freshly exported body-face CUT vectors for P24-BT-428, 429, 430, 431L and 431R matched the earlier D03 review contours entity-for-entity and agreed with native face areas. The source disk SHA-256 before and after remained `6B87B8BD3180C1245A2FAD42D3304F895F3F9CC53084CFC30A62DEFD220277B3`. Its isometric image was visually inspected. A transient in-memory rebuild dirty flag did not imply a saved source change; the owned process subsequently exited. The comparison report is `work/tensioner-source-reexport-20260925/comparison.json`.
+
+A controlled **one-set dry-fit trial only** was packaged as `outputs/P24-D03-TENSIONER-FA01-20260925.zip`, SHA-256 `F3C764DA4FE3AA825CC6C37E9260C6813096AA288DE6E4CE4C768BD874932836`. Separate 5 mm and 8 mm SS400 4 × 8 ft sheets each have aligned ETCH-first/CUT-second files, 10 mm stock margin, 5 mm spacing and three fiducials. The six physical blanks carry full part numbers plus FA01, with vertical marks on the narrow 430/431 webs. Contours, quantity, material-contained marks and ZIP entry hashes were checked; both nest previews, part-mark preview and one-page Thai cut/fit/QC sheet were visually inspected. The shop has not cut the set. Project QC Task `TASK-2026-00065` was created and reloaded/read back Open/Testing/High with physical measurement, actual 422-427 fit and no-weld/no-repeat requirements.
+
+The trial does not release a tensioner weldment. Weld lands, torch access, fixture, load, guide spacing, full idler travel, installed interference, chain hand-turn and service removal remain unverified. F01 stays the only production-issued cut/weld scope. Pilot lesson: re-export from the latest saved body after a later source save, compare geometric entities rather than timestamps or byte hashes alone, and mark all trial blanks so physical QC cannot be confused with a production cut.
+
 ## 25 September complete cabinet circuit review and QC hold
 
 The earlier E01 review omitted the installed terminal distribution and filter-fan branch. The current three-page Thai review PDF at `outputs/P24-ELECTRICAL-E01-REVIEW-20260925/P24-E01-WIRE-TAGS-QC-TH-REVIEW.pdf` has SHA-256 `3E819BA59F6D96F31D385CFEAF3ECBF9E06C1DDCE99F2F3BC944A928A98423C7` and 20 two-ended wire tags. Its final three A4 pages were rendered and visually inspected; text extraction found every tag, an embedded IBM Plex Sans Thai font and no raster objects. The sheet remains **review only; do not wire or energize**.
