@@ -1,4 +1,11 @@
 # P24 Tipak brush table: design-to-fabrication pilot
+## 26 September 101-identity component ledger catches up with the guard study
+
+The current internal component ledger was advanced from R06 to R07 after the isolated 39-body V7 guard study. It still contains 101 fabricated/assembly identities: 18 F01 production-issued, one P24-BT-505 one-piece machining trial and 82 engineering holds. Only six guard rows (400, 410, 411, 418, 419 and 432) changed; the generation script verifies that the other 95 rows and all identities, quantities, Item links and release states remain unchanged. The review candidate was visually inspected and saved, but source guard 410 still has its unsupported open free end, and the real holder weld, hardware, PMMA, tool/reach path and first article remain open. Evidence: work/p24-component-audit-r07-20260926/README-REVIEW-ONLY.md; CSV SHA-256 4562F6A536ED37750AF908F741D101D446C246DF3EA7FC411A6D0C1EA19AA26B.
+
+Pilot lesson: a historical per-component ledger can silently lag an expanded multibody BOM. Keep the 93-row September 25 ledger historical; use the 101-row R07 register, and preserve explicit parent-body partial visual classes for nested child blanks instead of calling them individually accepted. No new shop, order or service issue followed from this ledger update; F01 remains the only production-issued scope.
+
+
 ## 26 September integrated V7 guard with four cap M5 source screws
 
 The isolated integrated V7 guard study was extended from 35 to 39 saved/reopened valid bodies by adding four copies of the existing source M5×10 screw geometry at the V7 cap holes. Ten new local native Boolean checks found only the four expected D4.2 pilot/thread-material envelope overlaps of 28.902652 mm³ each. A broad-phase screen against every non-replaced current-root component found zero bodies near those four new screws, so it made zero additional root Booleans; the prior 35-body root screen still supports the remainder of the candidate. The full isometric was visually inspected and root SHA-256 ECF9D4474C2C8880C4A6638D912596475C7AADEC3D03AC25E88225E5FDA050FF stayed unchanged. Evidence: work/guard-integrated-v7-cap-m5-20260926/README_REVIEW_ONLY.md, saved part SHA-256 77F12897E3266237A0734DB058E2EEB3C5CC89D8EEAD43CE3C3403477839DFB4.
