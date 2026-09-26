@@ -323,3 +323,7 @@ The 101-row component matrix R06 advances only P24-BT-505 to a one-piece FA01 ma
 ### 26 September 2026 — a brief free native slot did not establish ownership
 
 After shared CAD PID 43336 exited, a guarded P24-BT-503 metadata helper was attempted with the expected saved hash still present. Another unrelated CAD process PID 40156 started before the helper's precondition check, so it refused `Shared native process active; no edit attempted`. P24-BT-503 remained SHA-256 D54F7AAB90DC128BE91B3650A77C69135D57BF6368010C15268B2D9091508813. No source or cabinet status was advanced. Pilot lesson: a process-free snapshot is not an ownership lease on a shared workstation; the mutation itself must recheck ownership and fail closed if another session wins the race.
+
+### 26 September 2026 — separate technical identification from preferred sourcing
+
+[RS Thailand product 205-2858](https://th.rs-online.com/web/p/ac-motors/2052858) identifies the exact Motovario TP80B4 0,75 230/400-50 B14 MV / [configuration 4167440](https://docs.rs-online.com/35a6/A700000007102365.pdf) used for the P24 motor interface study. Its manufacturer drawing supports the flange/shaft/electrical dimensions, but the owner requested MISUMI sourcing and no exact MISUMI Thailand order code was found. The project therefore records RS as an alternate reference only; it does not change the purchase checkpoint, create a stock Item, assert current price or inventory, or issue an order. Pilot lesson: source-backed technical identity and procurement-channel authority are distinct fields and gates.
