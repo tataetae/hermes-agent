@@ -909,3 +909,14 @@ The existing Customer `TIPAK อุตสาหกรรมไทยบรรจ
 
 Pilot lesson: creating an exact disabled design Item resolves identifier traceability but must not be conflated with received stock, supplier orderability, physical fit, purchasing authorization or design release. Keep the Item disabled, state the conditional installed quantity and preserve a review-only BOM boundary until those checks close.
 
+
+## 27 September exact 30 A QF1 candidate, R06 BOM and Thai R42
+
+The exact MISUMI Thailand listing `NF63-CV 2P 30A` was found for the Mitsubishi two-pole mechanical family used in the saved P24 cabinet. The manufacturer catalogue supports the 2P geometry; the company Delta ME300 manual for `VFD4A8ME21ANNAA` recommends a 30 A non-fuse breaker in Table 7-10, whereas 20 A in the neighboring table is a Class T fuse rating. Neither source proves that the installed branch conductor/fault current/trip curve is coordinated or that the delivered breaker is 30 A. The formerly requested 20 A breaker remains held.
+
+The exact ERP Item `NF63-CV 2P 30A` was created/read back disabled (Raw Material/Nos, purchase item). The R06 review-only BOM links that Item to the existing one-unit `NF63-CV2P` checkpoint; six of 69 purchase checkpoints now have exact disabled Items, 63 no exact Item. It changed only ten workbook values plus wrapping/height in the breaker row, passed recalc/error scan and cell/style/table comparison, and its overview/breaker/tail proofs were visually inspected. XLSX SHA-256 1F546709BA5D5430348384427EFCEF86CD9BD352EB081BDF8C0888E55CC5F6C9. The Thai R42 internal technician manuscript adds page 23 with the exact design identity, the 30 A vs 20 A distinction, a mechanical cabinet reference view and an explicit no-order/no-wiring hold. All 23 A4 pages and page 23 at 180 dpi were visually checked; QA passed; PDF SHA-256 21C03D1A887C75117255ACF3A3BC8359B44F43FEFE1DD9C2C4F8DF886D4DD339. Evidence: P24 workspace `outputs/P24-BOM-SNAPSHOT-R06-20260927/README-REVIEW-ONLY.md` and `outputs/P24-TECHNICIAN-MANUAL-REVIEW-R42-20260927/README-REVIEW-ONLY.md`.
+
+ERP QC Task TASK-2026-00062 was updated/read back Open/High with the breaker and E01 holds. No purchase, wiring, energization, cabinet release or root CAD change occurred. F01 remains the sole production-issued fabrication scope.
+
+Pilot lesson: a configured catalog variant and an engineering Item can resolve part-number ambiguity without converting a generic CAD envelope into a proven electrical rating. Keep mechanical fit, protection coordination, received-part evidence and release authority distinct; expose the distinction on the technician's own Thai sheet.
+
