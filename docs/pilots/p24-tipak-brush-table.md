@@ -1,4 +1,10 @@
 # P24 Tipak brush table: design-to-fabrication pilot
+## 26 September motor bridge contact is not a frame load path
+
+A source-bound section of current 311/315 laser profiles found three short retained plate spans under bridge 315, totaling 19.5 mm on one web side inside its 90 mm width. The current saved-pose body boxes put 315 31.1 mm from frame anchor 314 in local Y. This proves the bridge cannot be credited as a direct motor-to-frame joint; actual force transfer must be qualified through ribs 312/313 and their plate/anchor welds. The 0.2 mm direct 311/314 gap remains. The plotted section was visually inspected and all source hashes, calculations and limits are recorded in work/motor-bridge-joint-review-20260926/README-REVIEW-ONLY.md. D03 remains held; F01 is the only production issue.
+
+Pilot lesson: a keyed component that looks structural in an isometric can be isolated from the frame. Measure each candidate weld interface in the saved pose, separate retained material from effective seam length, and do not let a nominal slot perimeter stand in for a verified weld/load path.
+
 ## 26 September Thai technician review R20 and electrical source reconciliation
 
 The five-page P24-TECHNICIAN-MANUAL-TH-R20-REVIEW.pdf is the current internal manuscript. It adds visually checked native five-blank motor views and a clearly marked isolated V7 guard study to the Thai technician review, with the 0.2 mm direct 311/314 gap and the limits of the cap-screw exterior corridor stated on the page. All five A4 page renders were inspected, the reopened PDF had five pages and two image objects on the new page, embedded IBM Plex Sans Thai was checked, and the extracted text had none of the prohibited platform names. PDF SHA-256: 32BD0C9B0DA375CBA6FA23890636803B82910072357A9D0C4E9C335D8799E587. Evidence: outputs/P24-TECHNICIAN-MANUAL-REVIEW-R20-20260926/README-REVIEW-ONLY.md. This is review-only; the motor, guard, cabinet and wiring remain held, and F01 is still the sole production issue.
