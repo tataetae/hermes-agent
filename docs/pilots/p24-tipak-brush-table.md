@@ -928,3 +928,11 @@ ERP QC Task TASK-2026-00062 was updated/read back Open/High with the breaker and
 
 Pilot lesson: a configured catalog variant and an engineering Item can resolve part-number ambiguity without converting a generic CAD envelope into a proven electrical rating. Keep mechanical fit, protection coordination, received-part evidence and release authority distinct; expose the distinction on the technician's own Thai sheet.
 
+
+## 27 September Customer Thai shorthand and R04 visual-source provenance
+
+Live ERP Customer readback reconfirmed that the existing `TIPAK อุตสาหกรรมไทยบรรจุภัณฑ์` record has `customer_details = TIPAK = ไทยแพ็ค (ชื่อเรียกภาษาไทยสำหรับโครงการ P24 โต๊ะแปรง)`. No Customer rename, duplicate, or extra write was needed.
+
+The prior R03 visual register's P24-BT-540 native source hash was stale after the 27 September saved weld-callout metadata correction. The native log pins one body, geometry unchanged, clean save and the updated weld description; a post-save isometric was visually inspected. R04 changes only eight 540 provenance fields, then rehashes all 69 exact-current standalone native-source/image pairs. It preserves 14 parent-bound partial identities and 18 F01 packet-level identities, for 101 classified fabricated identities. R04 CSV SHA-256 `959FCE99E9F7C0444E9A3DC83E70FB9BB0E531D1EFD525A62F8A2F550DECCD13`. Eight 3×3 review sheets were rendered and inspected at original resolution, with no blank/clipped standalone panel; atlas index SHA-256 `10A94BF9FC0308084725884FDD58AD5BF12447CFD64004F944BBB0838DD011AF`. Evidence: P24 workspace `work/p24-visual-coverage-r04-20260927/README-REVIEW-ONLY.md` and `work/p24-visual-atlas-r04-20260927/README-REVIEW-ONLY.md`.
+
+Pilot lesson: a visual-evidence register needs full current-source hash checking, even when an earlier audit count still passes. A metadata-only native save can invalidate a screenshot's provenance claim without changing geometry. Refresh that specific source/image evidence and inspect the visual sheets, while keeping source-shape review separate from installed interface, physical first article and fabrication release. D03, guard and E01 remain held; F01 alone is production-issued.
