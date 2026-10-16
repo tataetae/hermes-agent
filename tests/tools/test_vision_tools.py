@@ -116,9 +116,9 @@ class TestImageToBase64DataUrl:
         """Native pixels must be used directly instead of reattached by a tool turn."""
         description = VISION_ANALYZE_SCHEMA["description"].lower()
 
-        assert "already contains an attached image" in description
-        assert "do not call this tool for the same image" in description
-        assert "built-in vision" in description
+        assert "not already present in the conversation" in description
+        assert "inspect attached images directly" in description
+        assert "do not load the same image again" in description
 
 
     def test_file_not_found_raises(self, tmp_path):

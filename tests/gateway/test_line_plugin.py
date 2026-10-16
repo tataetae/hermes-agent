@@ -37,6 +37,7 @@ split_for_line = _line.split_for_line
 build_postback_button_message = _line.build_postback_button_message
 _resolve_chat = _line._resolve_chat
 _allowed_for_source = _line._allowed_for_source
+_MessageDeduplicator = _line._MessageDeduplicator
 RequestCache = _line.RequestCache
 _LINE_DM_SAFE_INTERNAL_ERROR = _line._LINE_DM_SAFE_INTERNAL_ERROR
 _filter_line_dm_outbound = _line._filter_line_dm_outbound
@@ -672,11 +673,11 @@ class TestSlowLLMPostbackRegression:
         # The gateway's periodic heartbeat (stamped ``_interim_send`` by ``_interim_metadata``)
         # arrives while the postback button is PENDING; the real answer follows.
         rid = adapter._cache.register_pending("Uchat")
-        adapter._pending_buttons["Uchat"] = rid
+        adapter._pending_buttons[("Uchat", "")] = rid
         asyncio.run(adapter.send("Uchat", "⏳ Working — 3 min — iteration 1/60, research_market",
                                  metadata={"_interim_send": True}))
         assert adapter._cache.get(rid).state is State.PENDING, "heartbeat must not fill the cache"
-        assert adapter._client.push.await_count == 1, "heartbeat lands as a visible bubble"
+        assert adapter._client.push.await_count == 0, "interim status stays out of LINE"
         asyncio.run(adapter.send("Uchat", "Final answer: task completed"))
         assert adapter._cache.get(rid).payload == "Final answer: task completed"
 
@@ -685,19 +686,20 @@ class TestSlowLLMPostbackRegression:
         # neither may absorb a later send or leave the chat stuck.
         rid = adapter._cache.register_pending("Uchat")
         adapter._cache.set_ready(rid, "Previous answer")
-        adapter._pending_buttons["Uchat"] = rid
+        adapter._cache.mark_delivered(rid)
+        adapter._pending_buttons[("Uchat", "")] = rid
         result = asyncio.run(adapter.send("Uchat", "Answer to the NEXT user message"))
         assert result.success and adapter._client.push.await_count == 1, "next answer reaches the wire"
         assert adapter._cache.get(rid).payload == "Previous answer"
-        assert "Uchat" not in adapter._pending_buttons
+        assert ("Uchat", "") not in adapter._pending_buttons
         # Expired button tap: user gets a notice and the dead mapping is dropped.
-        adapter._pending_buttons["Uchat"] = "ghost-rid"
+        adapter._pending_buttons[("Uchat", "")] = "00000000-0000-4000-8000-000000000001"
         asyncio.run(adapter._handle_postback_event({
             "replyToken": "reply-token", "source": {"type": "user", "userId": "Uchat"},
-            "postback": {"data": json.dumps({"action": "show_response", "request_id": "ghost-rid"})}}))
+            "postback": {"data": json.dumps({"action": "show_response", "request_id": "00000000-0000-4000-8000-000000000001"})}}))
         adapter._client.reply.assert_awaited_once()
-        assert adapter._client.reply.await_args.args[1][0]["text"] == adapter.expired_text
-        assert "Uchat" not in adapter._pending_buttons
+        assert "ปุ่มนี้หมดอายุ" in adapter._client.reply.await_args.args[1][0]["text"]
+        assert ("Uchat", "") not in adapter._pending_buttons
 
     def test_group_delivery_is_policy_dropped_without_client_call(self, monkeypatch):
         monkeypatch.delenv("LINE_CHANNEL_ACCESS_TOKEN", raising=False)

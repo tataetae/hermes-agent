@@ -80,28 +80,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote as _urlquote
 
-from agent.secret_scope import UnscopedSecretError as _UnscopedSecretError
-from agent.secret_scope import get_secret as _scoped_get_secret
+from gateway.platforms._shared import get_scoped_secret as _get_scoped_secret
 
 
-def _get_scoped_secret(name, default=None):
-    """Scope-aware credential read with the default-profile startup fallback.
-
-    Secondary profiles construct their adapters under a profile secret
-    scope -- the scope is authoritative and a scoped miss returns ``default``
-    (no cross-profile borrow from ``os.environ``, which may hold another
-    profile's value). The DEFAULT profile's adapter constructs and sends
-    *unscoped* under multiplexing, where a bare ``get_secret`` would raise
-    ``UnscopedSecretError`` and crash this path; there ``os.environ`` is that
-    profile's own value, so fall back to it. Same pattern as the Slack
-    ``SLACK_APP_TOKEN`` read (#59739) and
-    ``gateway/platforms/whatsapp_common.py::_get_wsecret``.
-    """
-    try:
-        val = _scoped_get_secret(name, default)
-    except _UnscopedSecretError:
-        val = os.getenv(name)
-    return val if val is not None else default
+def _credential(value):
+    return value.strip() if isinstance(value, str) else ""
 
 
 logger = logging.getLogger(__name__)
@@ -121,6 +104,7 @@ from gateway.platforms.base import (
     cache_audio_from_bytes,
     cache_document_from_bytes,
     cache_image_from_bytes,
+    cache_image_from_bytes_async,
     cache_video_from_bytes,
 )
 from gateway.config import Platform
@@ -244,7 +228,7 @@ def _hindsight_log_group_event(
     text: str,
     timestamp: str,
     parsed_intent: str = "",
-    media_urls: Optional[List[str]] = None,
+    media_urls: Optional[list[str]] = None,
 ) -> None:
     """Fire-and-forget Hindsight insert — called via asyncio.to_thread from the adapter."""
     import json as _json
@@ -332,7 +316,7 @@ def strip_markdown_preserving_urls(text: str) -> str:
     return text
 
 
-def split_for_line(text: str, max_chars: int = LINE_SAFE_BUBBLE_CHARS) -> List[str]:
+def split_for_line(text: str, max_chars: int = LINE_SAFE_BUBBLE_CHARS) -> list[str]:
     """Split ``text`` into LINE-sized bubbles, preferring paragraph/line breaks.
 
     Returns at most ``LINE_MAX_MESSAGES_PER_CALL`` chunks; longer text is
@@ -344,7 +328,7 @@ def split_for_line(text: str, max_chars: int = LINE_SAFE_BUBBLE_CHARS) -> List[s
     if len(text) <= max_chars:
         return [text]
 
-    chunks: List[str] = []
+    chunks: list[str] = []
     remaining = text
     while remaining and len(chunks) < LINE_MAX_MESSAGES_PER_CALL:
         if len(remaining) <= max_chars:
@@ -417,9 +401,9 @@ class _CacheEntry:
     state: State
     payload: Any = None
     chat_id: str = ""
-    message_order: List[str] = field(default_factory=list)
-    responses: Dict[str, Any] = field(default_factory=dict)
-    covered_message_ids: Set[str] = field(default_factory=set)
+    message_order: list[str] = field(default_factory=list)
+    responses: dict[str, Any] = field(default_factory=dict)
+    covered_message_ids: set[str] = field(default_factory=set)
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -439,7 +423,7 @@ class RequestCache:
         path: Optional[Path] = None,
         pending_timeout_seconds: Optional[int] = None,
     ) -> None:
-        self._entries: Dict[str, _CacheEntry] = {}
+        self._entries: dict[str, _CacheEntry] = {}
         self._ttl = ttl_seconds
         self._pending_ttl = pending_ttl_seconds
         self._path = path
@@ -651,7 +635,7 @@ class _MessageDeduplicator:
     """Bounded, restart-safe ledger for LINE webhook event IDs."""
 
     def __init__(self, max_size: int = 1000, path: Optional[Path] = None) -> None:
-        self._seen: Dict[str, float] = {}
+        self._seen: dict[str, float] = {}
         self._max = max_size
         self._path = path
         if path and path.is_file():
@@ -698,7 +682,7 @@ class _MessageDeduplicator:
 # Source / chat-id resolution
 # ---------------------------------------------------------------------------
 
-def _resolve_chat(source: Dict[str, Any]) -> Tuple[str, str]:
+def _resolve_chat(source: dict[str, Any]) -> tuple[str, str]:
     """Return ``(chat_id, chat_type)`` from a LINE event ``source`` block.
 
     LINE sources are one of:
@@ -719,12 +703,12 @@ def _resolve_chat(source: Dict[str, Any]) -> Tuple[str, str]:
 
 
 def _allowed_for_source(
-    source: Dict[str, Any],
+    source: dict[str, Any],
     *,
     allow_all: bool,
-    user_ids: Set[str],
-    group_ids: Set[str],
-    room_ids: Set[str],
+    user_ids: set[str],
+    group_ids: set[str],
+    room_ids: set[str],
 ) -> bool:
     """Three-list gate — credit PR #18153."""
     if allow_all:
@@ -764,7 +748,7 @@ class _LineClient:
             "Content-Type": "application/json",
         }
 
-    async def reply(self, reply_token: str, messages: List[Dict[str, Any]]) -> None:
+    async def reply(self, reply_token: str, messages: list[dict[str, Any]]) -> None:
         import aiohttp
         timeout = aiohttp.ClientTimeout(total=self._timeout)
         async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
@@ -777,7 +761,7 @@ class _LineClient:
                     body = await resp.text()
                     raise RuntimeError(f"LINE reply {resp.status}: {body[:200]}")
 
-    async def push(self, chat_id: str, messages: List[Dict[str, Any]]) -> None:
+    async def push(self, chat_id: str, messages: list[dict[str, Any]]) -> None:
         if not self._allow_push:
             raise RuntimeError("Automatic LINE push is disabled by policy")
         import aiohttp
@@ -840,14 +824,14 @@ class _LineClient:
 # Message builders
 # ---------------------------------------------------------------------------
 
-def _text_message(text: str) -> Dict[str, Any]:
+def _text_message(text: str) -> dict[str, Any]:
     """Build a LINE text message object, capped to per-bubble max."""
     if len(text) > LINE_PER_BUBBLE_CHARS:
         text = text[: LINE_PER_BUBBLE_CHARS - 1] + "…"
     return {"type": "text", "text": text}
 
 
-def _image_message(original_url: str, preview_url: Optional[str] = None) -> Dict[str, Any]:
+def _image_message(original_url: str, preview_url: Optional[str] = None) -> dict[str, Any]:
     return {
         "type": "image",
         "originalContentUrl": original_url,
@@ -855,7 +839,7 @@ def _image_message(original_url: str, preview_url: Optional[str] = None) -> Dict
     }
 
 
-def _audio_message(url: str, duration_ms: int = 1000) -> Dict[str, Any]:
+def _audio_message(url: str, duration_ms: int = 1000) -> dict[str, Any]:
     return {
         "type": "audio",
         "originalContentUrl": url,
@@ -863,7 +847,7 @@ def _audio_message(url: str, duration_ms: int = 1000) -> Dict[str, Any]:
     }
 
 
-def _video_message(url: str, preview_url: str) -> Dict[str, Any]:
+def _video_message(url: str, preview_url: str) -> dict[str, Any]:
     return {
         "type": "video",
         "originalContentUrl": url,
@@ -873,7 +857,7 @@ def _video_message(url: str, preview_url: str) -> Dict[str, Any]:
 
 def build_postback_button_message(
     text: str, button_label: str, request_id: str
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Template Buttons message — the slow-LLM postback bubble.
 
     From PR #18153 (leepoweii). Template Buttons stay tappable from chat
@@ -908,7 +892,7 @@ def build_postback_button_message(
 # steered). When the postback cache has a PENDING entry we *bypass* the
 # cache for these so they reach the user as visible bubbles instead of
 # being silently swallowed. From PR #18153.
-_SYSTEM_BYPASS_PREFIXES: Tuple[str, ...] = (
+_SYSTEM_BYPASS_PREFIXES: tuple[str, ...] = (
     "⚡ Interrupting",
     "⏳ Queued",
     "⏩ Steered",
@@ -926,7 +910,7 @@ def _is_system_bypass(content: str) -> bool:
 # Configuration helpers
 # ---------------------------------------------------------------------------
 
-def _csv_set(value: str) -> Set[str]:
+def _csv_set(value: str) -> set[str]:
     if not value:
         return set()
     return {x.strip() for x in value.split(",") if x.strip()}
@@ -1048,7 +1032,7 @@ _LINE_DM_OPERATIONAL_NOISE_RE = re.compile(
 )
 
 
-def _strip_line_reasoning_prefix(content: str) -> Tuple[str, bool]:
+def _strip_line_reasoning_prefix(content: str) -> tuple[str, bool]:
     """Remove a gateway-rendered reasoning preface from a LINE reply.
 
     The gateway normally renders reasoning as a fenced Markdown block before
@@ -1121,6 +1105,9 @@ def _filter_line_dm_outbound(
     if not enabled or not _is_line_dm_chat(chat_id):
         return text
 
+    if _LINE_DM_INTERNAL_ERROR_RE.search(text):
+        return _LINE_DM_SAFE_INTERNAL_ERROR
+
     # Reuse the gateway-wide secret redactor/provider mapper when available.
     # Function-level import avoids plugin-discovery import cycles.
     try:
@@ -1171,11 +1158,11 @@ class LineAdapter(BasePlatformAdapter):
         extra = getattr(config, "extra", {}) or {}
 
         # Credentials
-        self.channel_access_token = (
+        self.channel_access_token = _credential(
             _get_scoped_secret("LINE_CHANNEL_ACCESS_TOKEN")
             or extra.get("channel_access_token", "")
         )
-        self.channel_secret = (
+        self.channel_secret = _credential(
             _get_scoped_secret("LINE_CHANNEL_SECRET")
             or extra.get("channel_secret", "")
         )
@@ -1275,8 +1262,8 @@ class LineAdapter(BasePlatformAdapter):
         # per-chat insertion-ordered mapping keyed by LINE message id so rapid
         # follow-ups cannot overwrite one another and replies can consume the
         # token for the exact event they answer.
-        self._reply_tokens: Dict[str, Dict[str, Tuple[str, float]]] = {}
-        self._reply_token_tasks: Dict[Tuple[str, str], asyncio.Task] = {}
+        self._reply_tokens: dict[str, dict[str, tuple[str, float]]] = {}
+        self._reply_token_tasks: dict[tuple[str, str], asyncio.Task] = {}
         self.automatic_push = bool(extra.get("automatic_push", True))
         self.coalesce_followups = bool(extra.get("coalesce_followups", True))
         self.coalesce_followup_window_seconds = max(0, min(3600, float(
@@ -1294,7 +1281,7 @@ class LineAdapter(BasePlatformAdapter):
         # One request ID may be tapped several times before LINE returns from
         # the first delivery. Claim it in-memory before awaiting the network so
         # concurrent postbacks cannot deliver the same answer twice.
-        self._postback_inflight: Set[str] = set()
+        self._postback_inflight: set[str] = set()
         try:
             from hermes_constants import get_hermes_home
 
@@ -1306,13 +1293,13 @@ class LineAdapter(BasePlatformAdapter):
         self._lock_key: Optional[str] = None
 
         # Media state
-        self._media_tokens: Dict[str, Tuple[str, float]] = {}  # token → (path, expiry)
-        self._media_temp_paths: Set[str] = set()
+        self._media_tokens: dict[str, tuple[str, float]] = {}  # token → (path, expiry)
+        self._media_temp_paths: set[str] = set()
         self._media_ttl = MEDIA_TOKEN_TTL_SECONDS
 
         # A burst can contain several independent requests.  Each request gets
         # its own delayed recovery button and cache entry.
-        self._pending_buttons: Dict[Tuple[str, str], str] = {}
+        self._pending_buttons: dict[tuple[str, str], str] = {}
 
     # ------------------------------------------------------------------
     # Connection lifecycle
@@ -1340,9 +1327,10 @@ class LineAdapter(BasePlatformAdapter):
             from gateway.status import acquire_scoped_lock
             # Use a hash of the token so we don't write the secret to disk.
             tok_hash = hashlib.sha256(self.channel_access_token.encode()).hexdigest()[:16]
-            if not acquire_scoped_lock("line", tok_hash):
+            acquired, _existing = acquire_scoped_lock("line", tok_hash)
+            if not acquired:
                 self._set_fatal_error(
-                    "lock_conflict",
+                    "line_lock",
                     "LINE channel already in use by another profile",
                     retryable=False,
                 )
@@ -1503,7 +1491,7 @@ class LineAdapter(BasePlatformAdapter):
 
         return web.Response(status=200, text="ok")
 
-    async def _dispatch_event(self, event: Dict[str, Any]) -> None:
+    async def _dispatch_event(self, event: dict[str, Any]) -> None:
         event_type = event.get("type")
         source = event.get("source") or {}
         webhook_event_id = event.get("webhookEventId", "") or ""
@@ -1554,7 +1542,7 @@ class LineAdapter(BasePlatformAdapter):
         else:
             logger.debug("LINE: ignoring event type %r", event_type)
 
-    async def _handle_message_event(self, event: Dict[str, Any]) -> None:
+    async def _handle_message_event(self, event: dict[str, Any]) -> None:
         msg = event.get("message") or {}
         msg_type = msg.get("type", "")
         message_id = msg.get("id", "")
@@ -1587,8 +1575,8 @@ class LineAdapter(BasePlatformAdapter):
 
         # Handle media inbound — fetch the binary, cache it, and surface a
         # vision-tool-friendly local path on the MessageEvent.
-        media_urls: List[str] = []
-        media_types: List[str] = []
+        media_urls: list[str] = []
+        media_types: list[str] = []
         text = ""
 
         if msg_type == "text":
@@ -1657,7 +1645,7 @@ class LineAdapter(BasePlatformAdapter):
 
         await self.handle_message(event_obj)
 
-    async def _handle_postback_event(self, event: Dict[str, Any]) -> None:
+    async def _handle_postback_event(self, event: dict[str, Any]) -> None:
         """User tapped the slow-LLM postback button — deliver cached payload."""
         postback = event.get("postback") or {}
         data = postback.get("data", "") or ""
@@ -1693,6 +1681,7 @@ class LineAdapter(BasePlatformAdapter):
         if not self._client or not reply_token:
             return
         if not entry:
+            self._remove_pending_request(request_id)
             logger.info("LINE: expired/unknown answer button chat=%s", _line_id_fingerprint(chat_id))
             try:
                 await self._client.reply(reply_token, [_text_message(
@@ -1788,7 +1777,7 @@ class LineAdapter(BasePlatformAdapter):
         msg_type: str,
         *,
         filename: Optional[str] = None,
-    ) -> Tuple[Optional[str], str]:
+    ) -> tuple[Optional[str], str]:
         if not self._client or not message_id:
             return None, ""
         try:
@@ -1804,7 +1793,7 @@ class LineAdapter(BasePlatformAdapter):
         }.get(msg_type, ".bin")
         try:
             if msg_type == "image":
-                return cache_image_from_bytes(data, ext=ext), "image/jpeg"
+                return await cache_image_from_bytes_async(data, ext=ext), "image/jpeg"
             if msg_type == "audio":
                 media_type = mimetypes.guess_type(f"audio{ext}")[0] or "audio/mp4"
                 return cache_audio_from_bytes(data, ext=ext), media_type
@@ -1863,8 +1852,10 @@ class LineAdapter(BasePlatformAdapter):
         chat_id: str,
         content: str,
         reply_to: Optional[str] = None,
-        metadata: Optional[Dict[str, Any]] = None,
+        metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
+        if (metadata or {}).get("_interim_send"):
+            return SendResult(success=True, message_id="line-policy:interim-filtered")
         if self._group_outbound_is_blocked(chat_id, content):
             return _blocked_group_send_result()
         if not self._client:
@@ -1990,7 +1981,7 @@ class LineAdapter(BasePlatformAdapter):
         self,
         chat_id: str,
         reply_to: Optional[str] = None,
-    ) -> Tuple[str, bool]:
+    ) -> tuple[str, bool]:
         """Consume the reply token for ``reply_to``, or the oldest token.
 
         Returns ``(token, used_reply)``.
@@ -2021,9 +2012,12 @@ class LineAdapter(BasePlatformAdapter):
     ) -> Optional[str]:
         if reply_to:
             return self._pending_buttons.get((chat_id, reply_to))
-        for (pending_chat, _message_id), request_id in self._pending_buttons.items():
+        for (pending_chat, _message_id), request_id in list(self._pending_buttons.items()):
             if pending_chat == chat_id:
-                return request_id
+                entry = self._cache.get(request_id)
+                if entry and entry.state in (State.PENDING, State.READY):
+                    return request_id
+                self._remove_pending_request(request_id)
         return None
 
     def _remove_pending_request(self, request_id: str) -> None:
@@ -2094,7 +2088,7 @@ class LineAdapter(BasePlatformAdapter):
         if self._client and chat_id and not self._group_outbound_is_blocked(chat_id):
             await self._client.loading(chat_id)
 
-    async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
+    async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         """Best-effort chat info derived from the chat_id prefix.
 
         LINE's chat-info APIs are limited and per-source-type — instead of
@@ -2247,7 +2241,7 @@ class LineAdapter(BasePlatformAdapter):
         chat_id: str,
         image_path: str,
         caption: Optional[str] = None,
-        metadata: Optional[Dict[str, Any]] = None,
+        metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
         path = Path(image_path)
         if not path.exists() or not path.is_file():
@@ -2267,7 +2261,7 @@ class LineAdapter(BasePlatformAdapter):
         url = self._media_url(token, path.name)
         if not url.lower().startswith("https://"):
             return SendResult(success=False, error=f"LINE image URL must be HTTPS: {url}")
-        msgs: List[Dict[str, Any]] = [_image_message(url)]
+        msgs: list[dict[str, Any]] = [_image_message(url)]
         if caption:
             msgs.append(_text_message(caption))
         return await self._send_messages(chat_id, msgs)
@@ -2277,7 +2271,7 @@ class LineAdapter(BasePlatformAdapter):
         chat_id: str,
         audio_path: str,
         duration_ms: int = 1000,
-        metadata: Optional[Dict[str, Any]] = None,
+        metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
         path = Path(audio_path)
         if not path.exists() or not path.is_file():
@@ -2301,7 +2295,7 @@ class LineAdapter(BasePlatformAdapter):
         chat_id: str,
         video_path: str,
         preview_path: Optional[str] = None,
-        metadata: Optional[Dict[str, Any]] = None,
+        metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
         path = Path(video_path)
         if not path.exists() or not path.is_file():
@@ -2344,7 +2338,7 @@ class LineAdapter(BasePlatformAdapter):
     async def _send_messages(
         self,
         chat_id: str,
-        messages: List[Dict[str, Any]],
+        messages: list[dict[str, Any]],
     ) -> SendResult:
         """Send already-built message objects, batched at 5/call."""
         if self._group_outbound_is_blocked(chat_id):
@@ -2352,7 +2346,7 @@ class LineAdapter(BasePlatformAdapter):
         if not self._client:
             return SendResult(success=False, error="LINE adapter not connected")
         if self.filter_dm_errors and _is_line_dm_chat(chat_id):
-            filtered_messages: List[Dict[str, Any]] = []
+            filtered_messages: list[dict[str, Any]] = []
             for message in messages:
                 if message.get("type") != "text":
                     filtered_messages.append(message)
@@ -2421,12 +2415,12 @@ def _is_relative_to(child: Path, parent: Path) -> bool:
 
 def check_requirements() -> bool:
     """Plugin gate: require credentials AND aiohttp at runtime."""
-    if not _get_scoped_secret("LINE_CHANNEL_ACCESS_TOKEN"):
+    if not _credential(_get_scoped_secret("LINE_CHANNEL_ACCESS_TOKEN")):
         return False
-    if not _get_scoped_secret("LINE_CHANNEL_SECRET"):
+    if not _credential(_get_scoped_secret("LINE_CHANNEL_SECRET")):
         return False
     try:
-        import aiohttp  # noqa: F401
+        import aiohttp
     except ImportError:
         return False
     return True
@@ -2448,7 +2442,7 @@ def is_connected(config) -> bool:
     return validate_config(config)
 
 
-def _env_enablement() -> Optional[Dict[str, Any]]:
+def _env_enablement() -> Optional[dict[str, Any]]:
     """Auto-seed PlatformConfig.extra from env-only setups.
 
     Lets ``hermes status`` reflect a LINE configuration that lives entirely
@@ -2457,7 +2451,7 @@ def _env_enablement() -> Optional[Dict[str, Any]]:
     """
     if not (_get_scoped_secret("LINE_CHANNEL_ACCESS_TOKEN") and _get_scoped_secret("LINE_CHANNEL_SECRET")):
         return None
-    seeded: Dict[str, Any] = {}
+    seeded: dict[str, Any] = {}
     if os.getenv("LINE_PORT"):
         try:
             seeded["port"] = int(os.environ["LINE_PORT"])
@@ -2478,9 +2472,9 @@ async def _standalone_send(
     message: str,
     *,
     thread_id: Optional[str] = None,
-    media_files: Optional[List[str]] = None,
+    media_files: Optional[list[str]] = None,
     force_document: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Out-of-process push delivery for cron jobs running detached from the gateway.
 
     Without this hook ``deliver=line`` cron jobs fail with ``no live adapter``
@@ -2517,7 +2511,7 @@ async def _standalone_send(
     reasoning_allowed_users = _csv_set(
         os.getenv("LINE_REASONING_ALLOWED_USERS", "")
     ) | set(extra.get("reasoning_allowed_users", []))
-    token = (
+    token = _credential(
         _get_scoped_secret("LINE_CHANNEL_ACCESS_TOKEN")
         or extra.get("channel_access_token", "")
     )

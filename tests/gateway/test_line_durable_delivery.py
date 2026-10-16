@@ -20,6 +20,7 @@ def make_adapter(**extra):
     }))
     ad._client = MagicMock()
     ad._client.reply = AsyncMock()
+    ad._client.loading = AsyncMock()
     ad._client.push = AsyncMock()
     return ad
 

@@ -877,7 +877,7 @@ class TestNativeScreenshots:
 
     def test_vision_model_gets_multimodal_envelope(self, tmp_path, monkeypatch):
         shot = self._shot(tmp_path)
-        cli = _fake_cli(tmp_path, f'cat > /dev/null\necho "{shot}"\n')
+        cli = _fake_cli(tmp_path, f'cat > /dev/null\ntouch "{shot}"\necho "{shot}"\n')
         monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
         monkeypatch.setattr(
             "tools.vision_tools._should_use_native_vision_fast_path", lambda: True
@@ -895,7 +895,7 @@ class TestNativeScreenshots:
 
     def test_text_only_model_gets_plain_result_with_path(self, tmp_path, monkeypatch):
         shot = self._shot(tmp_path)
-        cli = _fake_cli(tmp_path, f'cat > /dev/null\necho "{shot}"\n')
+        cli = _fake_cli(tmp_path, f'cat > /dev/null\ntouch "{shot}"\necho "{shot}"\n')
         monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
         monkeypatch.setattr(
             "tools.vision_tools._should_use_native_vision_fast_path", lambda: False

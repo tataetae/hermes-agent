@@ -227,7 +227,8 @@ def test_default_spawn_retry_prompt_preserves_and_resumes_workspace(monkeypatch,
 
     from hermes_cli import kanban_db as kb
 
-    monkeypatch.setattr(kb, "_resolve_hermes_argv", lambda: ["hermes"])
+    from hermes_cli import kanban_db_dispatch as kbd
+    monkeypatch.setattr(kbd, "_resolve_hermes_argv", lambda: ["hermes"])
     captured = {}
 
     class FakeProc:
@@ -243,7 +244,7 @@ def test_default_spawn_retry_prompt_preserves_and_resumes_workspace(monkeypatch,
     task = _make_task(kb, assignee="elias")
     task.consecutive_failures = 1
 
-    kb._default_spawn(task, str(workspace))
+    kbd._default_spawn(task, str(workspace))
 
     prompt = captured["cmd"][captured["cmd"].index("-q") + 1]
     assert "preserved workspace" in prompt

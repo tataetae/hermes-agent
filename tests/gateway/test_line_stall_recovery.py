@@ -95,7 +95,8 @@ async def test_fresh_pending_remains_pending(monkeypatch):
     monkeypatch.setattr(line.time, 'time', lambda: now)
     await ad._handle_postback_event(event(rid))
     assert ad._cache.get(rid).state is line.State.PENDING
-    assert ad._client.reply.await_args.args[1][0]['type'] == 'template'
+    ad._client.reply.assert_not_awaited()
+    ad._client.loading.assert_awaited_once_with(CHAT)
 
 
 @pytest.mark.asyncio

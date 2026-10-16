@@ -177,9 +177,10 @@ def test_unrestricted_embedded_daemon_uses_private_socket_and_two_part_ack():
     assert proxy_args == ["mcp", "--embedded", "--socket", daemon.socket_path]
 
 
-def test_standard_backend_does_not_spawn_an_embedded_daemon():
+def test_standard_backend_does_not_spawn_an_embedded_daemon(monkeypatch):
     from tools.computer_use.cua_backend import CuaDriverBackend
 
+    monkeypatch.setattr("tools.computer_use.cua_backend.resolve_cua_driver_cmd", lambda: "/opt/cua-driver")
     standard = CuaDriverBackend(permission_mode="standard")
     unrestricted = CuaDriverBackend(permission_mode="unrestricted")
 
@@ -293,3 +294,11 @@ def test_no_escalation_warning_without_a_bypass(caplog):
     assert not [
         r for r in caplog.records if "escalated the cua-driver" in r.getMessage()
     ]
+
+
+def test_wsl_windows_unrestricted_uses_shared_driver_without_posix_daemon(monkeypatch):
+    from tools.computer_use import cua_backend
+    monkeypatch.setattr(cua_backend.sys, "platform", "linux")
+    monkeypatch.setattr(cua_backend, "resolve_cua_driver_cmd", lambda: "/mnt/c/tools/cua-driver.exe")
+    backend = cua_backend.CuaDriverBackend(permission_mode="unrestricted")
+    assert backend._embedded_daemon is None

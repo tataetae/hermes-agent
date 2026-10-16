@@ -302,6 +302,13 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     (fake_hermes_home / "memories").mkdir()
     (fake_hermes_home / "skills").mkdir()
     monkeypatch.setenv("HERMES_HOME", str(fake_hermes_home))
+    # A source checkout may itself live under the production home; sealed-payload
+    # discovery is irrelevant for these source tests and must not read that home.
+    import pm.environments as _pm_env
+    _payload_probe = _pm_env._payload_manifest
+    _source_root = Path(__file__).resolve().parents[1]
+    monkeypatch.setattr(_pm_env, "_payload_manifest", lambda root:
+        None if Path(root).resolve() == _source_root else _payload_probe(root))
     # A test that pins the process home (hermes_constants.pin_process_hermes_home) must not
     # leak that module-global into the next test's routed-profile decisions.
     try:
