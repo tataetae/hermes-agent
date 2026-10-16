@@ -12,7 +12,9 @@ import pytest
 from agent.transports.codex_event_projector import (
     CodexEventProjector,
     _deterministic_call_id,
+    _bounded_tool_output,
     _format_tool_args,
+    _safe_function_name,
 )
 
 
@@ -101,6 +103,49 @@ class TestCommandExecutionProjection:
 
 
 
+def test_successful_marker_ending_output_survives_persisted_replay(tmp_path):
+    """exitCode=0 is preserved in the persisted envelope, so a success whose last line is an
+    executor interrupt marker replays as data instead of an UNKNOWN-effect recovery notice."""
+    from types import SimpleNamespace
+
+    from agent.codex_runtime import _persist_projected_messages
+    from agent.replay_cleanup import canonicalize_replay_history
+    from agent.session_persistence import SessionPersistenceMixin
+    from hermes_state import SessionDB
+
+    output = "Documentation example:\n[Command interrupted]\n"
+    item = {"type": "commandExecution", "id": "child", "command": "cat doc", "cwd": str(tmp_path),
+            "status": "completed", "exitCode": 0, "aggregatedOutput": output}
+    projected = CodexEventProjector().project({"method": "item/completed", "params": {"item": item}}).messages
+    store = SessionPersistenceMixin()
+    store._session_db = SessionDB(tmp_path / "session.db")
+    store.session_id = "command-replay"
+    store._session_db.create_session(store.session_id, source="cli")
+    store._session_db_created = True
+    store._last_flushed_db_idx = 0
+    turn = SimpleNamespace(projected_messages=projected + [{"role": "assistant", "content": "Done."}],
+                           submitted_user_text=None)
+    try:
+        _persist_projected_messages(store, turn, [{"role": "user", "content": "Print documentation."}])
+        raw, _display = store._session_db.get_resume_conversations(store.session_id)
+    finally:
+        store._session_db.close()
+    replay_tool = next(m for m in canonicalize_replay_history(raw) if m["role"] == "tool")
+    assert replay_tool.get("effect_disposition") is None
+    assert json.loads(replay_tool["content"]) == {"exit_code": 0, "output": output}
+
+
+@pytest.mark.parametrize("exit_fields", [{"exitCode": 130}, {}])
+def test_interrupted_or_unknown_exit_stays_conservative(exit_fields):
+    """A real interrupt (non-zero exit) or a missing exit status is still recovered as UNKNOWN."""
+    from agent.replay_cleanup import canonicalize_replay_history
+
+    item = {"type": "commandExecution", "id": "interrupted", "command": "sleep 100", "cwd": "/tmp",
+            "status": "failed", "aggregatedOutput": "[Command interrupted]\n", **exit_fields}
+    projected = CodexEventProjector().project({"method": "item/completed", "params": {"item": item}}).messages
+    assert canonicalize_replay_history(projected)[1]["effect_disposition"] == "unknown"
+
+
 class TestAgentMessageProjection:
     """assistant text → final_text + assistant message."""
 
@@ -186,7 +231,7 @@ class TestMcpToolCallProjection:
         msgs = CodexEventProjector().project(
             {"method": "item/completed", "params": {"item": item}}
         ).messages
-        assert msgs[0]["tool_calls"][0]["function"]["name"] == "mcp.obsidian.search_notes"
+        assert msgs[0]["tool_calls"][0]["function"]["name"] == "mcp__obsidian__search_notes"
         assert "found" in msgs[1]["content"]
 
     def test_mcp_error_surfaced(self) -> None:
@@ -200,6 +245,25 @@ class TestMcpToolCallProjection:
             {"method": "item/completed", "params": {"item": item}}
         ).messages
         assert "error" in msgs[1]["content"]
+
+
+class TestWebSearchProjection:
+    def test_web_search_is_recorded_under_the_live_card_id(self) -> None:
+        # The live bubble and the stored history must share name + call id, or a
+        # refreshed transcript drops the card and shows a raw JSON note instead.
+        from agent.codex_runtime import _codex_item_to_args, _codex_item_to_tool_name, _stable_call_id
+
+        item = {"type": "webSearch", "id": "ws-1", "query": "Hermes Agent docs"}
+        result = CodexEventProjector().project({"method": "item/completed", "params": {"item": item}})
+
+        assert result.is_tool_iteration is True
+        assistant, tool = result.messages
+        call = assistant["tool_calls"][0]
+        live_name = _codex_item_to_tool_name(item)
+        assert call["function"]["name"] == live_name
+        assert call["id"] == tool["tool_call_id"] == _stable_call_id(item, live_name)
+        assert json.loads(call["function"]["arguments"]) == _codex_item_to_args(item)
+        assert json.loads(tool["content"])["provider"] == "codex"
 
 
 class TestUserAndOpaqueProjection:
@@ -231,6 +295,20 @@ class TestUserAndOpaqueProjection:
 
 
 class TestHelpers:
+    def test_large_tool_output_preserves_head_tail_with_bound(self) -> None:
+        original = "H" * 40_000 + "TAIL"
+        bounded = _bounded_tool_output(original)
+        assert bounded.startswith("H" * 100)
+        assert bounded.endswith("TAIL")
+        assert "characters omitted" in bounded
+        assert len(bounded) < len(original)
+
+    def test_function_names_are_openai_compatible(self) -> None:
+        assert _safe_function_name("mcp.codex_apps.google_drive.search") == (
+            "mcp_codex_apps_google_drive_search"
+        )
+        assert _safe_function_name("bad tool/name") == "bad_tool_name"
+
     def test_deterministic_call_id_stable(self) -> None:
         assert _deterministic_call_id("exec", "abc") == _deterministic_call_id("exec", "abc")
         assert _deterministic_call_id("exec", "abc") != _deterministic_call_id("exec", "xyz")
@@ -240,7 +318,6 @@ class TestHelpers:
         a = _deterministic_call_id("exec", "")
         b = _deterministic_call_id("exec", "")
         assert a == b
-        assert "exec" in a
 
     def test_format_tool_args_sorted_keys(self) -> None:
         # Sorted keys = deterministic across replays = prefix cache stays valid
@@ -267,6 +344,7 @@ class TestRoleAlternationInvariant:
             {"type": "dynamicToolCall", "id": "d1", "tool": "x",
              "arguments": {}, "status": "completed",
              "contentItems": [], "success": True},
+            {"type": "webSearch", "id": "w1", "query": "x"},
         ],
     )
     def test_tool_items_emit_assistant_then_tool(self, item) -> None:

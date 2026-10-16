@@ -116,6 +116,7 @@ from gateway.platforms.base import (
     BasePlatformAdapter,
     MessageEvent,
     MessageType,
+    ProcessingOutcome,
     SendResult,
     cache_audio_from_bytes,
     cache_document_from_bytes,
@@ -173,11 +174,11 @@ _WILDCARD_HOSTS = frozenset({"0.0.0.0", "::", ""})
 # Slow-LLM postback button defaults
 DEFAULT_SLOW_RESPONSE_THRESHOLD = 45.0  # seconds; 0 disables
 DEFAULT_PENDING_REPLY_TEXT = (
-    "🤔 Still thinking. Tap below to fetch the answer when it's ready."
+    "กำลังเตรียมคำตอบอยู่ กดปุ่มด้านล่างเพื่อรับคำตอบเมื่อพร้อม"
 )
-DEFAULT_BUTTON_LABEL = "Get answer"
-DEFAULT_DELIVERED_TEXT = "Already replied ✅"
-DEFAULT_INTERRUPTED_TEXT = "Run was interrupted before completion."
+DEFAULT_BUTTON_LABEL = "กดรับคำตอบ"
+DEFAULT_DELIVERED_TEXT = "ส่งคำตอบแล้ว ✅"
+DEFAULT_INTERRUPTED_TEXT = "การประมวลผลหยุดลง กรุณาส่งคำถามอีกครั้ง"
 
 # Media defaults
 MEDIA_TOKEN_TTL_SECONDS = 1800  # 30 minutes; LINE caches the URL aggressively
@@ -209,9 +210,80 @@ _FALLBACK_PNG_PREVIEW = bytes.fromhex(
 )
 
 
-# ---------------------------------------------------------------------------
+# ------------------------------------------------------------------------------------------------------------------------------------------
+# Hindsight group-event logger — fire-and-forget, never blocks webhook response
+# ------------------------------------------------------------------------------------------------------------------------------------------
+
+_HINDSIGHT_URL = "http://localhost:8888/v1/default/banks/hermes/memories"
+
+_INTENT_PATTERNS = [
+    (re.compile(r"\.dxf", re.IGNORECASE), "DXF_job"),
+    (re.compile(r"P20|P21|P22|P4|H2O2"), "project_hint"),
+    (re.compile(r"SS|SUS|เหล็ก|อลูมิเนียม|พลาสติก|steel|aluminum"), "material_hint"),
+    (re.compile(r"\.step|\.stp|\.plt", re.IGNORECASE), "has_file_attachment"),
+]
+
+
+def _parse_intent(text: str) -> str:
+    """Scan message text for DXF / project / material hints."""
+    tags = []
+    for pat, tag in _INTENT_PATTERNS:
+        if pat.search(text):
+            tags.append(tag)
+    qty = re.search(r"(\d+)\s*(ชิ้น|pcs|piece|pcs\.|num)", text, re.IGNORECASE)
+    if qty:
+        tags.append(f"qty={qty.group(1)}")
+    return " | ".join(tags) if tags else ""
+
+
+def _hindsight_log_group_event(
+    chat_id: str,
+    chat_type: str,
+    user_id: str,
+    user_name: str,
+    text: str,
+    timestamp: str,
+    parsed_intent: str = "",
+    media_urls: Optional[List[str]] = None,
+) -> None:
+    """Fire-and-forget Hindsight insert — called via asyncio.to_thread from the adapter."""
+    import json as _json
+    from urllib.request import urlopen
+    from urllib.error import URLError
+
+    content_parts = [
+        f"[LINE {chat_type}] {chat_id}",
+        f"From: {user_id}" + (f" ({user_name})" if user_name else ""),
+        f"Text: {text}",
+        f"Timestamp: {timestamp}",
+    ]
+    if parsed_intent:
+        content_parts.append(f"Intent: {parsed_intent}")
+    if media_urls:
+        content_parts.append(f"Media: {', '.join(media_urls)}")
+
+    content = "\n".join(content_parts)
+    payload = _json.dumps({"async": True, "items": [{"content": content}]}).encode()
+
+    req = __import__("urllib.request", fromlist=["Request"]).Request(
+        _HINDSIGHT_URL,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(req, timeout=10) as resp:
+            if resp.status not in (200, 202):
+                logger.warning("hindsight_log: status %s", resp.status)
+    except URLError as exc:
+        logger.warning("hindsight_log: URL error (%s) — will not retry", exc)
+    except Exception as exc:
+        logger.warning("hindsight_log: unexpected error (%s) — will not retry", exc)
+
+
+# --------------------------------------------------------------------------
 # Markdown stripping (URL-preserving)
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------
 
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)")
 _MD_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
@@ -345,12 +417,15 @@ class _CacheEntry:
     state: State
     payload: Any = None
     chat_id: str = ""
+    message_order: List[str] = field(default_factory=list)
+    responses: Dict[str, Any] = field(default_factory=dict)
+    covered_message_ids: Set[str] = field(default_factory=set)
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
 
 class RequestCache:
-    """In-memory cache for slow-LLM postback retrieval.
+    """Slow-LLM answer cache, optionally persisted with atomic snapshots.
 
     PRs #18153 originally combined two TTLs — one for PENDING (24h) and
     a shorter one for READY/DELIVERED/ERROR (1h). We keep the same model
@@ -361,34 +436,165 @@ class RequestCache:
         self,
         ttl_seconds: int = 3600,
         pending_ttl_seconds: int = 86400,
+        path: Optional[Path] = None,
+        pending_timeout_seconds: Optional[int] = None,
     ) -> None:
         self._entries: Dict[str, _CacheEntry] = {}
         self._ttl = ttl_seconds
         self._pending_ttl = pending_ttl_seconds
+        self._path = path
+        self._pending_timeout = pending_timeout_seconds
+        recovered = 0
+        if path is not None and path.exists():
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            if saved.get("version") != 1:
+                raise ValueError("Unsupported LINE answer cache version")
+            for rid, item in saved.get("entries", {}).items():
+                item["state"] = State(item["state"])
+                item["covered_message_ids"] = set(item.get("covered_message_ids", []))
+                entry = _CacheEntry(**item)
+                if entry.state is State.PENDING:
+                    # Work is process-local. Do not silently replay tool writes.
+                    entry.state = State.ERROR
+                    entry.payload = self._interrupted_payload(entry, DEFAULT_INTERRUPTED_TEXT)
+                    entry.updated_at = time.time()
+                    recovered += 1
+                self._entries[rid] = entry
+        if recovered:
+            # Recovery must be durable too: otherwise disk-based audits still
+            # see PENDING forever and every subsequent boot resets its TTL.
+            self._persist()
+            logger.info("LINE: recovered %d interrupted answer request(s); saved responses preserved", recovered)
+
+    @staticmethod
+    def _interrupted_payload(entry: _CacheEntry, message: str) -> str:
+        saved = "\n\n".join(str(value) for value in entry.responses.values() if value)
+        if saved:
+            return message + "\n\nคำตอบที่บันทึกไว้ก่อนหยุด (อาจยังไม่ครบ):\n" + saved
+        return message
+
+    def _persist(self) -> None:
+        if self._path is None:
+            return
+        self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        entries = {
+            rid: {**vars(entry), "state": entry.state.value,
+                  "covered_message_ids": sorted(entry.covered_message_ids)}
+            for rid, entry in self._entries.items()
+        }
+        fd, temporary = tempfile.mkstemp(prefix=".line-answers-", dir=self._path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump({"version": 1, "entries": entries}, stream, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self._path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
 
     def register_pending(self, chat_id: str) -> str:
+        self.prune()
         rid = str(uuid.uuid4())
         self._entries[rid] = _CacheEntry(state=State.PENDING, chat_id=chat_id)
+        self._persist()
         return rid
 
     def get(self, request_id: str) -> Optional[_CacheEntry]:
         return self._entries.get(request_id)
 
-    def set_ready(self, request_id: str, payload: Any) -> None:
+    def link_message(self, request_id: str, message_id: str) -> bool:
+        """Attach one inbound message to an undelivered response burst.
+
+        A follow-up can arrive after the first response made the burst READY
+        but before the user taps the button. In that case, reopen the burst so
+        a tap cannot deliver an incomplete set of answers.
+        """
         entry = self._entries.get(request_id)
-        if entry is None or entry.state is not State.PENDING:
-            return
-        entry.state = State.READY
-        entry.payload = payload
+        if (
+            entry is None
+            or not message_id
+            or entry.state not in {State.PENDING, State.READY}
+        ):
+            return False
+        if message_id not in entry.message_order:
+            entry.message_order.append(message_id)
+        if message_id not in entry.covered_message_ids and entry.state is State.READY:
+            entry.state = State.PENDING
+            entry.payload = None
         entry.updated_at = time.time()
+        self._persist()
+        return True
+
+    def set_ready(
+        self,
+        request_id: str,
+        payload: Any,
+        message_id: Optional[str] = None,
+    ) -> None:
+        entry = self._entries.get(request_id)
+        if entry is None or entry.state not in {State.PENDING, State.READY, State.ERROR}:
+            return
+
+        # Legacy/single-response callers do not register message IDs. Keep the
+        # original state-machine behavior for those requests.
+        if not entry.message_order:
+            entry.state = State.READY
+            entry.payload = payload
+            entry.updated_at = time.time()
+            self._persist()
+            return
+
+        response_message_id = message_id
+        if not response_message_id:
+            response_message_id = next(
+                (
+                    expected_id
+                    for expected_id in entry.message_order
+                    if expected_id not in entry.responses
+                ),
+                None,
+            )
+        if not response_message_id:
+            return
+        if response_message_id not in entry.message_order:
+            entry.message_order.append(response_message_id)
+        entry.responses[response_message_id] = payload
+
+        # Busy-text debounce combines adjacent queued inputs into one agent
+        # turn and retains the newest message ID as the reply anchor. A reply
+        # to that anchor therefore covers every earlier unanswered message in
+        # the burst, while the payload itself is included only once.
+        response_index = entry.message_order.index(response_message_id)
+        entry.covered_message_ids.update(entry.message_order[: response_index + 1])
+
+        if any(
+            expected_id not in entry.covered_message_ids
+            for expected_id in entry.message_order
+        ):
+            entry.state = State.PENDING
+            entry.payload = None
+            entry.updated_at = time.time()
+            self._persist()
+            return
+
+        entry.state = State.READY
+        entry.payload = "\n\n".join(
+            str(entry.responses[expected_id])
+            for expected_id in entry.message_order
+            if expected_id in entry.responses
+        )
+        entry.updated_at = time.time()
+        self._persist()
 
     def set_error(self, request_id: str, message: str) -> None:
         entry = self._entries.get(request_id)
         if entry is None or entry.state is not State.PENDING:
             return
         entry.state = State.ERROR
-        entry.payload = message
+        entry.payload = self._interrupted_payload(entry, message)
         entry.updated_at = time.time()
+        self._persist()
 
     def mark_delivered(self, request_id: str) -> None:
         entry = self._entries.get(request_id)
@@ -396,11 +602,25 @@ class RequestCache:
             return
         entry.state = State.DELIVERED
         entry.updated_at = time.time()
+        self._persist()
 
     def find_pending_for_chat(self, chat_id: str) -> Optional[str]:
         for rid, entry in self._entries.items():
             if entry.state is State.PENDING and entry.chat_id == chat_id:
                 return rid
+        return None
+
+    def find_open_for_chat(
+        self, chat_id: str, max_age_seconds: Optional[float] = None,
+    ) -> Optional[str]:
+        """Return an unconsumed DM burst within the follow-up window."""
+        now = time.time()
+        for rid, entry in self._entries.items():
+            if entry.state not in {State.PENDING, State.READY} or entry.chat_id != chat_id:
+                continue
+            if max_age_seconds is not None and now - entry.created_at > max_age_seconds:
+                continue
+            return rid
         return None
 
     def prune(self) -> int:
@@ -409,13 +629,17 @@ class RequestCache:
         for rid in list(self._entries.keys()):
             entry = self._entries[rid]
             if entry.state is State.PENDING:
-                if now - entry.created_at > self._pending_ttl:
+                if self._pending_timeout and now - entry.created_at > self._pending_timeout:
+                    self.set_error(rid, "การประมวลผลเกินเวลาที่กำหนด กรุณาส่งคำถามอีกครั้ง")
+                elif now - entry.created_at > self._pending_ttl:
                     del self._entries[rid]
                     removed += 1
             else:
                 if now - entry.updated_at > self._ttl:
                     del self._entries[rid]
                     removed += 1
+        if removed:
+            self._persist()
         return removed
 
 
@@ -424,11 +648,37 @@ class RequestCache:
 # ---------------------------------------------------------------------------
 
 class _MessageDeduplicator:
-    """Bounded LRU of LINE webhook event IDs to ignore at-least-once retries."""
+    """Bounded, restart-safe ledger for LINE webhook event IDs."""
 
-    def __init__(self, max_size: int = 1000) -> None:
+    def __init__(self, max_size: int = 1000, path: Optional[Path] = None) -> None:
         self._seen: Dict[str, float] = {}
         self._max = max_size
+        self._path = path
+        if path and path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    self._seen = {
+                        str(key): float(value)
+                        for key, value in loaded.items()
+                        if key and isinstance(value, (int, float))
+                    }
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                logger.warning("LINE: ignoring malformed webhook dedup ledger")
+
+    def _persist(self) -> None:
+        if not self._path:
+            return
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_suffix(self._path.suffix + ".tmp")
+            tmp.write_text(
+                json.dumps(self._seen, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            tmp.replace(self._path)
+        except OSError as exc:
+            logger.warning("LINE: could not persist webhook dedup ledger: %s", exc)
 
     def is_duplicate(self, event_id: str) -> bool:
         if not event_id:
@@ -440,6 +690,7 @@ class _MessageDeduplicator:
             cutoff = sorted(self._seen.values())[len(self._seen) // 10 or 1]
             self._seen = {k: v for k, v in self._seen.items() if v > cutoff}
         self._seen[event_id] = time.time()
+        self._persist()
         return False
 
 
@@ -503,7 +754,9 @@ class _LineClient:
     for the four endpoints we actually call).
     """
 
-    def __init__(self, channel_access_token: str, *, timeout: float = 15.0) -> None:
+    def __init__(self, channel_access_token: str, *, timeout: float = 15.0,
+                 allow_push: bool = True) -> None:
+        self._allow_push = allow_push
         self._token = channel_access_token
         self._timeout = timeout
         self._headers = {
@@ -525,6 +778,8 @@ class _LineClient:
                     raise RuntimeError(f"LINE reply {resp.status}: {body[:200]}")
 
     async def push(self, chat_id: str, messages: List[Dict[str, Any]]) -> None:
+        if not self._allow_push:
+            raise RuntimeError("Automatic LINE push is disabled by policy")
         import aiohttp
         timeout = aiohttp.ClientTimeout(total=self._timeout)
         async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
@@ -638,11 +893,11 @@ def build_postback_button_message(
             "actions": [
                 {
                     "type": "postback",
-                    "label": button_label[:20] or "Get answer",
+                    "label": button_label[:20] or DEFAULT_BUTTON_LABEL,
                     "data": json.dumps(
                         {"action": "show_response", "request_id": request_id}
                     ),
-                    "displayText": button_label[:300] or "Get answer",
+                    "displayText": button_label[:300] or DEFAULT_BUTTON_LABEL,
                 }
             ],
         },
@@ -682,6 +937,221 @@ def _truthy_env(name: str, default: bool = False) -> bool:
     if v is None:
         return default
     return v.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _is_line_group_chat(chat_id: str) -> bool:
+    """Return whether *chat_id* is a shared LINE destination.
+
+    LINE reserves ``C`` for groups and ``R`` for multi-person rooms. Keep this
+    predicate at the adapter boundary so conversational replies, busy
+    acknowledgements, postbacks, media, and detached cron delivery all share
+    the same listening-only policy.
+    """
+    return bool(chat_id) and chat_id.startswith(("C", "R"))
+
+
+def _is_line_dm_chat(chat_id: str) -> bool:
+    """Return whether *chat_id* is a one-to-one LINE user destination."""
+    return bool(chat_id) and chat_id.startswith("U")
+
+
+_LINE_GROUP_SILENCE_META_RE = re.compile(
+    r"^\s*[_*~`]*\(?\s*(?:"
+    r"listen[- ]only\s*:\s*(?:group|room)\s*[—–-]\s*empty\s+final\s+text"
+    r"|no\s+reply\b.*"
+    r"|silent\s+observer\s+mode.*"
+    r"|staying\s+silent\s+per\s+observer\s+mode.*"
+    r"|listen\s+and\s+record\s+only.*"
+    r"|group\s+outbound\s+is\s+prohibited.*"
+    r")\)?[_*~`]*\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _is_line_group_silence_meta(content: Any) -> bool:
+    """Drop internal silent-observer narration before it can reach a group."""
+    return bool(_LINE_GROUP_SILENCE_META_RE.fullmatch(str(content or "")))
+
+
+def _is_valid_postback_request_id(value: Any) -> bool:
+    """Accept only canonical UUID4 IDs generated by :class:`RequestCache`."""
+    if not isinstance(value, str) or len(value) != 36:
+        return False
+    try:
+        parsed = uuid.UUID(value)
+    except (ValueError, AttributeError):
+        return False
+    return parsed.version == 4 and str(parsed) == value
+
+
+def _line_id_fingerprint(value: Any) -> str:
+    """Return a stable, non-reversible identifier for delivery correlation."""
+    if value is None or value == "":
+        return "-"
+    return hashlib.sha256(str(value).encode("utf-8", errors="replace")).hexdigest()[:12]
+
+
+def _blocked_group_send_result() -> SendResult:
+    """Acknowledge an intentional policy drop without triggering retries."""
+    return SendResult(success=True, message_id="line-policy:group-outbound-blocked")
+
+
+_LINE_DM_SAFE_INTERNAL_ERROR = (
+    "⚠️ Hermes hit an internal error. Technical details were kept out of LINE "
+    "and remain in the gateway logs. Please retry once."
+)
+
+# Final safety net for text that can bypass the core gateway's normal final-
+# response sanitizer (notably detached cron delivery and adapter-level system
+# sends). Keep this deliberately shape-based and anchored: an ordinary answer
+# such as "The error in the PLC logic is ..." must not be mistaken for a raw
+# runtime envelope.
+_LINE_DM_INTERNAL_ERROR_RE = re.compile(
+    r"(?:"
+    r"^\s*(?:[^A-Za-z0-9\{]{0,4}\s*)?(?:"
+    r"traceback\s*\(most recent call last\)"
+    r"|(?:error|fatal|failure|exception)(?:\s+[A-Za-z_][\w.-]*)?\s*:"
+    r"|[A-Za-z_][\w.]*?(?:Error|Exception)\s*:"
+    r"|(?:tool(?:\s+call)?|mcp|gateway|adapter|runtime|worker)\s+"
+    r"(?:failed|error|exception)\b"
+    r"|(?:failed|unable)\s+to\s+(?:call|connect|execute|initialize|invoke|load|parse|send|start)\b"
+    r"|an?\s+(?:internal|unexpected)\s+error\b"
+    r"|something\s+went\s+wrong\b"
+    r"|https?\s*\d{3}\b"
+    r"|[45]\d{2}\s+(?:bad\s+request|unauthorized|forbidden|not\s+found|"
+    r"too\s+many\s+requests|internal\s+server\s+error|service\s+unavailable)\b"
+    r"|\{\s*['\"](?:error|exception|traceback)['\"]\s*:"
+    r")"
+    r"|^\s*File\s+['\"].+['\"],\s+line\s+\d+"
+    r")",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+_LINE_DM_OPERATIONAL_NOISE_RE = re.compile(
+    r"^\s*(?:[^A-Za-z0-9]{0,4}\s*)?(?:"
+    r"compressing\s+context\b"
+    r"|compacting\s+context\b"
+    r"|context\s+compaction\b"
+    r"|context\s+compression\s+(?:timed\s+out|made\s+no\s+progress|failed|started|still\s+streaming)\b"
+    r"|queued\s+for\s+the\s+next\s+turn\b"
+    r"|interrupting\s+(?:the\s+)?current\s+(?:task|run)\b"
+    r"|steered\s+(?:into|toward)\s+(?:the\s+)?current\s+(?:task|run)\b"
+    r"|redirected\s+(?:the\s+)?current\s+(?:task|run)\b"
+    r"|subagent\s+(?:is\s+)?working\b"
+    r"|retrying\s+(?:the\s+)?(?:model|provider|request|tool)\b"
+    r"|retry\s+\d+(?:\s*/\s*\d+)?\b"
+    r"|attempt\s+\d+\s*/\s*\d+\b"
+    r"|waiting\s+for\s+(?:the\s+)?(?:model|provider|tool)\b"
+    r"|(?:tool|mcp)\s+(?:call\s+)?(?:started|running|retrying)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _strip_line_reasoning_prefix(content: str) -> Tuple[str, bool]:
+    """Remove a gateway-rendered reasoning preface from a LINE reply.
+
+    The gateway normally renders reasoning as a fenced Markdown block before
+    the visible answer. LINE cannot protect that block as private metadata, so
+    a destination that is not explicitly allowlisted must never receive it.
+    Unknown/plain reasoning envelopes fail closed instead of guessing where
+    the scratchpad ends.
+    """
+    text = str(content or "")
+    stripped = text.lstrip()
+
+    # Default gateway style: ``💭 **Reasoning:**`` + fenced block + answer.
+    if re.match(r"^💭\s*\*{0,2}reasoning:?\*{0,2}\s*\n```", stripped, re.IGNORECASE):
+        fence_start = stripped.find("```")
+        opening_end = stripped.find("\n", fence_start)
+        closing_start = stripped.find("```", opening_end + 1)
+        if opening_end >= 0 and closing_start >= 0:
+            remainder = stripped[closing_start + 3 :].lstrip("\r\n ")
+            return remainder, True
+        return "", True
+
+    # Discord-style subtext and generic blockquote styles are configurable at
+    # the gateway level. They are not useful in LINE, but strip them safely if
+    # a profile was copied from another platform.
+    lines = stripped.splitlines(keepends=True)
+    if lines and re.match(r"^-#\s*💭\s*reasoning:?", lines[0], re.IGNORECASE):
+        idx = 1
+        while idx < len(lines) and lines[idx].lstrip().startswith("-#"):
+            idx += 1
+        return "".join(lines[idx:]).lstrip(), True
+    if lines and re.match(r"^>\s*💭\s*\*{0,2}reasoning:?", lines[0], re.IGNORECASE):
+        idx = 1
+        while idx < len(lines) and lines[idx].lstrip().startswith(">"):
+            idx += 1
+        return "".join(lines[idx:]).lstrip(), True
+
+    # Provider/native wrappers occasionally survive to the platform boundary.
+    if re.match(r"^<(?:think|thinking|reasoning)\b", stripped, re.IGNORECASE):
+        match = re.match(
+            r"^<(?P<tag>think|thinking|reasoning)\b[^>]*>.*?</(?P=tag)>\s*",
+            stripped,
+            re.IGNORECASE | re.DOTALL,
+        )
+        return (stripped[match.end() :].lstrip() if match else ""), True
+
+    # A rendered/plain reasoning header has lost its structural delimiter.
+    # Suppress the whole bubble: leaking scratch text is worse than requiring
+    # the user to retry the answer.
+    if re.match(r"^(?:💭\s*)?(?:reasoning|thinking)\s*:", stripped, re.IGNORECASE):
+        return "", True
+
+    return text, False
+
+
+def _filter_line_dm_outbound(
+    chat_id: str,
+    content: str,
+    *,
+    enabled: bool = True,
+    reasoning_allowed: bool = False,
+) -> Optional[str]:
+    """Redact and classify one-to-one LINE output at the adapter boundary.
+
+    Returns ``None`` for transient operational chatter, a short stable notice
+    for a raw internal exception/envelope, or sanitized conversational text.
+    The message body is never logged; fingerprints let operators correlate a
+    filtered bubble with the server-side diagnostic without leaking it.
+    """
+    text = str(content or "")
+    if not enabled or not _is_line_dm_chat(chat_id):
+        return text
+
+    # Reuse the gateway-wide secret redactor/provider mapper when available.
+    # Function-level import avoids plugin-discovery import cycles.
+    try:
+        from gateway.run import _sanitize_gateway_final_response
+
+        text = _sanitize_gateway_final_response("line", text)
+    except Exception:
+        # Fail closed for error-shaped content below. Conversational text is
+        # preserved if the shared helper is unavailable during early startup.
+        pass
+
+    if not reasoning_allowed:
+        text, removed_reasoning = _strip_line_reasoning_prefix(text)
+        if removed_reasoning:
+            logger.warning(
+                "LINE: stripped reasoning from non-owner DM chat=%s",
+                _line_id_fingerprint(chat_id),
+            )
+
+    body = text.strip()
+    if not body:
+        return None
+
+    fingerprint = hashlib.sha256(body.encode("utf-8", errors="replace")).hexdigest()[:12]
+    if _LINE_DM_OPERATIONAL_NOISE_RE.search(body):
+        logger.info("LINE: suppressed operational DM noise fingerprint=%s", fingerprint)
+        return None
+    if _LINE_DM_INTERNAL_ERROR_RE.search(body):
+        logger.warning("LINE: replaced internal DM error fingerprint=%s", fingerprint)
+        return _LINE_DM_SAFE_INTERNAL_ERROR
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -746,6 +1216,29 @@ class LineAdapter(BasePlatformAdapter):
             os.getenv("LINE_ALLOWED_ROOMS", "")
         ) | set(extra.get("allowed_rooms", []))
 
+        # Listening-only safety policy for LINE groups.  This is separate
+        # from inbound allowlists: allowed group traffic can still be logged
+        # and processed, but no reply/push/media/postback may leave Hermes.
+        self.block_group_outbound = _truthy_env(
+            "LINE_BLOCK_GROUP_OUTBOUND",
+            bool(extra.get("block_group_outbound", False)),
+        )
+
+        # One-to-one chats remain enabled, but raw runtime/tool/provider
+        # envelopes and retry chatter must not escape into LINE. Logs retain
+        # the detailed diagnostics; the chat receives at most a short notice.
+        self.filter_dm_errors = _truthy_env(
+            "LINE_FILTER_DM_ERRORS",
+            bool(extra.get("filter_dm_errors", True)),
+        )
+
+        # Reasoning is private operator data. A platform-wide /reasoning show
+        # toggle must not expose it to every DM recipient, so the final adapter
+        # boundary permits it only for explicitly named LINE user IDs.
+        self.reasoning_allowed_users = _csv_set(
+            os.getenv("LINE_REASONING_ALLOWED_USERS", "")
+        ) | set(extra.get("reasoning_allowed_users", []))
+
         # Slow-LLM postback button threshold
         try:
             self.slow_response_threshold = float(
@@ -778,9 +1271,37 @@ class LineAdapter(BasePlatformAdapter):
         self._app = None  # aiohttp.web.Application
         self._runner = None  # aiohttp.web.AppRunner
         self._site = None  # aiohttp.web.TCPSite
-        self._reply_tokens: Dict[str, Tuple[str, float]] = {}  # chat_id → (token, expiry)
-        self._cache = RequestCache()
-        self._dedup = _MessageDeduplicator()
+        # Reply tokens are scoped to the webhook event, not the chat.  Keep a
+        # per-chat insertion-ordered mapping keyed by LINE message id so rapid
+        # follow-ups cannot overwrite one another and replies can consume the
+        # token for the exact event they answer.
+        self._reply_tokens: Dict[str, Dict[str, Tuple[str, float]]] = {}
+        self._reply_token_tasks: Dict[Tuple[str, str], asyncio.Task] = {}
+        self.automatic_push = bool(extra.get("automatic_push", True))
+        self.coalesce_followups = bool(extra.get("coalesce_followups", True))
+        self.coalesce_followup_window_seconds = max(0, min(3600, float(
+            extra.get("coalesce_followup_window_seconds", 120)
+        )))
+        from hermes_constants import get_hermes_home
+        cache_path = (
+            Path(get_hermes_home()) / "gateway" / "line_answers.json"
+            if extra.get("durable_answers", False) else None
+        )
+        self._cache = RequestCache(
+            path=cache_path, ttl_seconds=86400,
+            pending_timeout_seconds=max(60, min(86400, int(extra.get("pending_timeout_seconds", 1200)))),
+        )
+        # One request ID may be tapped several times before LINE returns from
+        # the first delivery. Claim it in-memory before awaiting the network so
+        # concurrent postbacks cannot deliver the same answer twice.
+        self._postback_inflight: Set[str] = set()
+        try:
+            from hermes_constants import get_hermes_home
+
+            dedup_path = Path(get_hermes_home()) / "gateway" / "line_webhook_dedup.json"
+        except Exception:
+            dedup_path = Path.home() / ".hermes" / "gateway" / "line_webhook_dedup.json"
+        self._dedup = _MessageDeduplicator(path=dedup_path)
         self._bot_user_id: Optional[str] = None
         self._lock_key: Optional[str] = None
 
@@ -789,15 +1310,23 @@ class LineAdapter(BasePlatformAdapter):
         self._media_temp_paths: Set[str] = set()
         self._media_ttl = MEDIA_TOKEN_TTL_SECONDS
 
-        # Pending-button slot per chat — ensures one outstanding postback
-        # button per chat at a time. Postback cache request_id keyed by chat_id.
-        self._pending_buttons: Dict[str, str] = {}
+        # A burst can contain several independent requests.  Each request gets
+        # its own delayed recovery button and cache entry.
+        self._pending_buttons: Dict[Tuple[str, str], str] = {}
 
     # ------------------------------------------------------------------
     # Connection lifecycle
     # ------------------------------------------------------------------
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
+        if self.block_group_outbound:
+            logger.warning(
+                "LINE: listening-only policy active; all group outbound messaging is blocked"
+            )
+        if self.filter_dm_errors:
+            logger.warning(
+                "LINE: DM error filtering active; raw internal diagnostics stay in gateway logs"
+            )
         if not self.channel_access_token or not self.channel_secret:
             self._set_fatal_error(
                 "config_missing",
@@ -822,7 +1351,7 @@ class LineAdapter(BasePlatformAdapter):
         except ImportError:
             self._lock_key = None
 
-        self._client = _LineClient(self.channel_access_token)
+        self._client = _LineClient(self.channel_access_token, allow_push=self.automatic_push)
 
         # Best-effort: fetch our own bot userId for self-message filtering.
         # If the call fails (offline tests, transient 5xx) we fall back to
@@ -883,6 +1412,8 @@ class LineAdapter(BasePlatformAdapter):
             return False
 
         self._mark_connected()
+        logger.info("LINE: delivery policy automatic_push=%s durable_answers=%s coalesce_followups=%s",
+                    self.automatic_push, self._cache._path is not None, self.coalesce_followups)
         logger.info(
             "LINE: webhook listening on %s:%s%s%s",
             self.webhook_host or "* (all interfaces, IPv4+IPv6)",
@@ -894,6 +1425,13 @@ class LineAdapter(BasePlatformAdapter):
 
     async def disconnect(self) -> None:
         self._mark_disconnected()
+
+        for task in list(self._reply_token_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._reply_token_tasks.clear()
+        self._reply_tokens.clear()
+        self._postback_inflight.clear()
 
         if self._site is not None:
             try:
@@ -991,6 +1529,22 @@ class LineAdapter(BasePlatformAdapter):
             logger.info("LINE: rejecting unauthorized source %s", source)
             return
 
+        event_timestamp = event.get("timestamp")
+        try:
+            event_age_ms = max(0, int(time.time() * 1000) - int(event_timestamp))
+        except (TypeError, ValueError):
+            event_age_ms = -1
+        chat_id, _chat_type = _resolve_chat(source)
+        logger.info(
+            "LINE: inbound accepted type=%s event=%s message=%s chat=%s redelivery=%s age_ms=%s",
+            event_type,
+            _line_id_fingerprint(webhook_event_id),
+            _line_id_fingerprint((event.get("message") or {}).get("id")),
+            _line_id_fingerprint(chat_id),
+            bool((event.get("deliveryContext") or {}).get("isRedelivery")),
+            event_age_ms,
+        )
+
         if event_type == "message":
             await self._handle_message_event(event)
         elif event_type == "postback":
@@ -1009,12 +1563,27 @@ class LineAdapter(BasePlatformAdapter):
         chat_id, chat_type = _resolve_chat(source)
         user_id = source.get("userId", "") or chat_id
 
-        # Stash the reply token for outbound use.
-        if chat_id and reply_token:
-            self._reply_tokens[chat_id] = (
-                reply_token,
-                time.time() + LINE_REPLY_TOKEN_TTL_SECONDS,
-            )
+        # A permanent recovery command: no model call, no saved reply token,
+        # and no cross-chat lookup. It also finds answers cached after a lost token.
+        if (chat_type == "dm" and self._client and reply_token
+                and msg_type == "text" and (msg.get("text") or "").strip() == "กดรับคำตอบ"):
+            self._cache.prune()
+            candidates = [(rid, entry) for rid, entry in self._cache._entries.items()
+                          if entry.chat_id == chat_id and entry.state in {State.READY, State.ERROR, State.PENDING}]
+            candidates.sort(key=lambda pair: (pair[1].state is State.PENDING, pair[1].created_at))
+            if candidates:
+                rid = candidates[0][0]
+                await self._handle_postback_event({**event, "postback": {"data": json.dumps(
+                    {"action": "show_response", "request_id": rid})}})
+            else:
+                await self._client.reply(reply_token, [_text_message("ยังไม่มีคำตอบที่รอรับครับ กรุณาส่งคำถามได้เลย")])
+            return
+
+        # Stash the event-scoped reply token for outbound use.  The independent
+        # deadline task also protects messages queued behind a long first turn:
+        # it converts each expiring token into a postback recovery button.
+        if chat_id and reply_token and not self._group_outbound_is_blocked(chat_id):
+            self._store_reply_token(chat_id, message_id, reply_token)
 
         # Handle media inbound — fetch the binary, cache it, and surface a
         # vision-tool-friendly local path on the MessageEvent.
@@ -1066,6 +1635,26 @@ class LineAdapter(BasePlatformAdapter):
             media_types=media_types,
         )
 
+        # Hindsight fire-and-forget — log group/room messages to memory without
+        # blocking the agent.  DM messages are not logged here (they appear in
+        # Hermes session history already).
+        if chat_type in ("group", "room"):
+            ts = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime())
+            intent = _parse_intent(text)
+            asyncio.create_task(
+                asyncio.to_thread(
+                    _hindsight_log_group_event,
+                    chat_id=chat_id,
+                    chat_type=chat_type,
+                    user_id=user_id,
+                    user_name=user_id,
+                    text=text,
+                    timestamp=ts,
+                    parsed_intent=intent,
+                    media_urls=media_urls or None,
+                )
+            )
+
         await self.handle_message(event_obj)
 
     async def _handle_postback_event(self, event: Dict[str, Any]) -> None:
@@ -1076,6 +1665,17 @@ class LineAdapter(BasePlatformAdapter):
         source = event.get("source") or {}
         chat_id, _ = _resolve_chat(source)
 
+        # Slow-response recovery buttons are created only for one-to-one chats.
+        # Reject groups, rooms, and malformed sources even if a future profile
+        # accidentally disables the broader outbound block.
+        if not _is_line_dm_chat(chat_id):
+            self._group_outbound_is_blocked(chat_id)
+            logger.warning(
+                "LINE: ignored non-DM postback chat=%s",
+                _line_id_fingerprint(chat_id),
+            )
+            return
+
         try:
             parsed = json.loads(data)
         except (TypeError, json.JSONDecodeError):
@@ -1084,48 +1684,103 @@ class LineAdapter(BasePlatformAdapter):
         if parsed.get("action") != "show_response":
             return
         request_id = parsed.get("request_id", "")
-        if not request_id:
+        if not _is_valid_postback_request_id(request_id):
+            logger.warning("LINE: ignored malformed postback request id")
             return
 
+        self._cache.prune()
         entry = self._cache.get(request_id)
-        if not self._client or not reply_token or not entry:
+        if not self._client or not reply_token:
+            return
+        if not entry:
+            logger.info("LINE: expired/unknown answer button chat=%s", _line_id_fingerprint(chat_id))
+            try:
+                await self._client.reply(reply_token, [_text_message(
+                    "ปุ่มนี้หมดอายุแล้วครับ พิมพ์ กดรับคำตอบ เพื่อรับคำตอบที่ยังค้างอยู่ หรือส่งคำถามใหม่ได้เลย"
+                )])
+            except Exception as exc:
+                logger.warning("LINE: expired-button reply failed: %s", type(exc).__name__)
             return
 
-        if entry.state is State.READY:
-            payload = entry.payload or ""
-            chunks = split_for_line(strip_markdown_preserving_urls(str(payload)))
-            messages = [_text_message(c) for c in chunks][:LINE_MAX_MESSAGES_PER_CALL]
-            try:
-                await self._client.reply(reply_token, messages)
-                self._cache.mark_delivered(request_id)
-                self._pending_buttons.pop(chat_id, None)
-            except Exception as exc:
-                logger.warning("LINE: postback reply failed (%s); falling back to push", exc)
-                try:
-                    await self._client.push(chat_id, messages)
+        # The random request ID is not authorization. Bind it to the exact DM
+        # that created it so copied/forged postback payloads cannot retrieve a
+        # different user's cached answer.
+        if entry.chat_id != chat_id:
+            logger.warning(
+                "LINE: rejected cross-chat postback request=%s chat=%s",
+                _line_id_fingerprint(request_id),
+                _line_id_fingerprint(chat_id),
+            )
+            return
+        if request_id in self._postback_inflight:
+            logger.info(
+                "LINE: ignored concurrent duplicate postback request=%s",
+                _line_id_fingerprint(request_id),
+            )
+            return
+
+        self._postback_inflight.add(request_id)
+        try:
+            if entry.state is State.READY:
+                payload = _filter_line_dm_outbound(
+                    chat_id,
+                    entry.payload or "",
+                    enabled=self.filter_dm_errors,
+                    reasoning_allowed=chat_id in self.reasoning_allowed_users,
+                )
+                if payload is None:
                     self._cache.mark_delivered(request_id)
-                    self._pending_buttons.pop(chat_id, None)
-                except Exception as exc2:
-                    logger.error("LINE: postback push fallback failed: %s", exc2)
-        elif entry.state is State.ERROR:
-            text = str(entry.payload or self.interrupted_text)
-            try:
-                await self._client.reply(reply_token, [_text_message(text)])
-                self._cache.mark_delivered(request_id)
-                self._pending_buttons.pop(chat_id, None)
-            except Exception as exc:
-                logger.warning("LINE: postback ERROR reply failed: %s", exc)
-        elif entry.state is State.DELIVERED:
-            try:
-                await self._client.reply(reply_token, [_text_message(self.delivered_text)])
-            except Exception:
-                pass
-        elif entry.state is State.PENDING:
-            # Still working — re-issue the wait notice.
-            try:
-                await self._client.reply(reply_token, [_text_message(self.pending_text)])
-            except Exception:
-                pass
+                    self._remove_pending_request(request_id)
+                    return
+                chunks = split_for_line(strip_markdown_preserving_urls(str(payload)))
+                messages = [_text_message(c) for c in chunks][:LINE_MAX_MESSAGES_PER_CALL]
+                try:
+                    await self._client.reply(reply_token, messages)
+                    self._cache.mark_delivered(request_id)
+                    self._remove_pending_request(request_id)
+                except Exception as exc:
+                    logger.warning("LINE: postback reply failed: %s", type(exc).__name__)
+                    if not self.automatic_push:
+                        # Keep READY; a later tap supplies a fresh token.
+                        return
+                    try:
+                        await self._client.push(chat_id, messages)
+                        self._cache.mark_delivered(request_id)
+                        self._remove_pending_request(request_id)
+                    except Exception as exc2:
+                        logger.error("LINE: postback push fallback failed: %s", exc2)
+            elif entry.state is State.ERROR:
+                text = _filter_line_dm_outbound(
+                    chat_id,
+                    str(entry.payload or self.interrupted_text),
+                    enabled=self.filter_dm_errors,
+                    reasoning_allowed=chat_id in self.reasoning_allowed_users,
+                ) or self.interrupted_text
+                try:
+                    await self._client.reply(reply_token, [
+                        _text_message(chunk) for chunk in split_for_line(text)
+                    ][:LINE_MAX_MESSAGES_PER_CALL])
+                    self._cache.mark_delivered(request_id)
+                    self._remove_pending_request(request_id)
+                except Exception as exc:
+                    logger.warning("LINE: postback ERROR reply failed: %s", exc)
+            elif entry.state is State.DELIVERED:
+                try:
+                    await self._client.reply(reply_token, [_text_message(self.delivered_text)])
+                except Exception:
+                    pass
+            elif entry.state is State.PENDING:
+                # Keep the original fetch card usable. Reposting it on every
+                # early tap creates a chat loop without making the answer ready.
+                # The loading indicator acknowledges the tap without adding
+                # another message, consuming the card, or starting a model turn.
+                logger.info(
+                    "LINE: answer still pending; kept original fetch card request=%s",
+                    _line_id_fingerprint(request_id),
+                )
+                await self._client.loading(chat_id)
+        finally:
+            self._postback_inflight.discard(request_id)
 
     async def _download_media(
         self,
@@ -1157,9 +1812,16 @@ class LineAdapter(BasePlatformAdapter):
                 media_type = mimetypes.guess_type(f"video{ext}")[0] or "video/mp4"
                 return cache_video_from_bytes(data, ext=ext), media_type
             document_name = filename or f"line_file{ext}"
+            document_type = mimetypes.guess_type(document_name)[0]
+            # A LINE ``file`` event is a document even when the OS MIME table
+            # calls the extension an image (notably ``.dxf`` ->
+            # ``image/vnd.dxf``). Preserve document semantics so the gateway
+            # does not send CAD files to vision_analyze as raster images.
+            if not document_type or document_type.startswith(("image/", "audio/", "video/")):
+                document_type = "application/octet-stream"
             return (
                 cache_document_from_bytes(data, document_name),
-                mimetypes.guess_type(document_name)[0] or "application/octet-stream",
+                document_type,
             )
         except Exception as exc:
             logger.warning("LINE: failed to cache %s payload: %s", msg_type, exc)
@@ -1169,6 +1831,33 @@ class LineAdapter(BasePlatformAdapter):
     # Outbound send (text)
     # ------------------------------------------------------------------
 
+    def _group_outbound_is_blocked(
+        self, chat_id: str, content: Optional[str] = None
+    ) -> bool:
+        """Enforce the listening-only group policy and clear send state."""
+        is_group = _is_line_group_chat(chat_id)
+        leaked_silence_meta = is_group and _is_line_group_silence_meta(content)
+        if not is_group or (not self.block_group_outbound and not leaked_silence_meta):
+            return False
+        self._reply_tokens.pop(chat_id, None)
+        for key, task in list(self._reply_token_tasks.items()):
+            if key[0] == chat_id:
+                self._reply_token_tasks.pop(key, None)
+                if not task.done():
+                    task.cancel()
+        for key, pending_rid in list(self._pending_buttons.items()):
+            if key[0] == chat_id:
+                self._pending_buttons.pop(key, None)
+                self._cache.set_error(pending_rid, "LINE group outbound blocked by policy")
+        reason = "silent-observer-meta" if leaked_silence_meta else "group-policy"
+        logger.warning(
+            "LINE: blocked outbound group message at gateway policy boundary "
+            "chat=%s reason=%s",
+            chat_id,
+            reason,
+        )
+        return True
+
     async def send(
         self,
         chat_id: str,
@@ -1176,23 +1865,38 @@ class LineAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
+        if self._group_outbound_is_blocked(chat_id, content):
+            return _blocked_group_send_result()
         if not self._client:
             return SendResult(success=False, error="LINE adapter not connected")
+
+        content = _filter_line_dm_outbound(
+            chat_id,
+            content,
+            enabled=self.filter_dm_errors,
+            reasoning_allowed=chat_id in self.reasoning_allowed_users,
+        )
+        if content is None:
+            return SendResult(success=True, message_id="line-policy:dm-noise-filtered")
 
         # System busy-acks (interrupting / queued / steered) bypass the
         # postback cache and route directly to LINE so they reach the user
         # as visible bubbles. Source: PR #18153.
         if _is_system_bypass(content):
-            return await self._send_text_chunks(chat_id, content, force_push=False)
+            return await self._send_text_chunks(
+                chat_id, content, force_push=False, reply_to=reply_to
+            )
 
         # If the chat has a PENDING postback button outstanding, route the
         # response into the cache for the user to fetch via tap.
-        pending_rid = self._pending_buttons.get(chat_id)
+        pending_rid = self._pending_request_for(chat_id, reply_to)
         if pending_rid:
-            self._cache.set_ready(pending_rid, content)
+            self._cache.set_ready(pending_rid, content, message_id=reply_to)
             return SendResult(success=True, message_id=pending_rid)
 
-        return await self._send_text_chunks(chat_id, content, force_push=False)
+        return await self._send_text_chunks(
+            chat_id, content, force_push=False, reply_to=reply_to
+        )
 
     async def _send_text_chunks(
         self,
@@ -1200,7 +1904,10 @@ class LineAdapter(BasePlatformAdapter):
         content: str,
         *,
         force_push: bool,
+        reply_to: Optional[str] = None,
     ) -> SendResult:
+        if self._group_outbound_is_blocked(chat_id, content):
+            return _blocked_group_send_result()
         if not self._client:
             return SendResult(success=False, error="LINE adapter not connected")
 
@@ -1209,15 +1916,27 @@ class LineAdapter(BasePlatformAdapter):
             return SendResult(success=True, message_id=None)
         messages = [_text_message(c) for c in chunks][:LINE_MAX_MESSAGES_PER_CALL]
 
-        token, used_reply = self._consume_reply_token(chat_id)
+        token, used_reply = self._consume_reply_token(chat_id, reply_to)
         if used_reply and not force_push:
             try:
                 await self._client.reply(token, messages)
+                logger.info(
+                    "LINE: reply delivered chat=%s message=%s",
+                    _line_id_fingerprint(chat_id),
+                    _line_id_fingerprint(reply_to),
+                )
                 return SendResult(success=True, message_id=token)
             except Exception as exc:
                 logger.info("LINE: reply token rejected (%s); falling back to push", exc)
                 # fall through to push
 
+        if not self.automatic_push:
+            rid = self._cache.register_pending(chat_id)
+            self._cache.set_ready(rid, content)
+            logger.info("LINE: answer cached without push chat=%s rid=%s",
+                        _line_id_fingerprint(chat_id), _line_id_fingerprint(rid))
+            return SendResult(success=True, message_id=rid,
+                              raw_response={"delivery": "cached", "delivered": False})
         try:
             await self._client.push(chat_id, messages)
             return SendResult(success=True, message_id=None)
@@ -1225,22 +1944,154 @@ class LineAdapter(BasePlatformAdapter):
             logger.error("LINE: push send failed: %s", exc)
             return SendResult(success=False, error=str(exc))
 
-    def _consume_reply_token(self, chat_id: str) -> Tuple[str, bool]:
-        """Consume a stashed reply token if present and unexpired.
+    def _store_reply_token(self, chat_id: str, message_id: str, token: str) -> str:
+        """Store one event-scoped token and join any open DM answer burst."""
+        token_key = message_id or f"event-{uuid.uuid4().hex}"
+        bucket = self._reply_tokens.setdefault(chat_id, {})
+        bucket[token_key] = (token, time.time() + LINE_REPLY_TOKEN_TTL_SECONDS)
+
+        # There is one fetch card per DM burst. Any follow-up received before
+        # that card is consumed becomes another expected response on the same
+        # request, including when the earlier answers were already READY.
+        open_request_id = self._cache.find_open_for_chat(
+                chat_id, max_age_seconds=self.coalesce_followup_window_seconds
+            ) if self.coalesce_followups else None
+        if (
+            open_request_id
+            and open_request_id not in self._postback_inflight
+            and self._cache.link_message(open_request_id, token_key)
+        ):
+            self._pending_buttons[(chat_id, token_key)] = open_request_id
+            self._consume_reply_token(chat_id, token_key)
+            logger.info(
+                "LINE: joined follow-up to slow-response burst chat=%s message=%s rid=%s",
+                _line_id_fingerprint(chat_id),
+                _line_id_fingerprint(token_key),
+                _line_id_fingerprint(open_request_id),
+            )
+            return token_key
+
+        if self.slow_response_threshold > 0 and _is_line_dm_chat(chat_id):
+            task_key = (chat_id, token_key)
+            previous = self._reply_token_tasks.pop(task_key, None)
+            if previous and not previous.done():
+                previous.cancel()
+            self._reply_token_tasks[task_key] = asyncio.create_task(
+                self._arm_slow_postback(chat_id, token_key)
+            )
+        return token_key
+
+    def _cancel_reply_token_task(self, chat_id: str, token_key: str) -> None:
+        task = self._reply_token_tasks.pop((chat_id, token_key), None)
+        if task and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+
+    def _consume_reply_token(
+        self,
+        chat_id: str,
+        reply_to: Optional[str] = None,
+    ) -> Tuple[str, bool]:
+        """Consume the reply token for ``reply_to``, or the oldest token.
 
         Returns ``(token, used_reply)``.
         """
-        entry = self._reply_tokens.pop(chat_id, None)
-        if not entry:
+        bucket = self._reply_tokens.get(chat_id)
+        if not bucket:
             return "", False
-        token, expires_at = entry
-        if not token or time.time() >= expires_at:
-            return "", False
-        return token, True
+
+        candidate_keys = [reply_to] if reply_to else list(bucket.keys())
+        now = time.time()
+        for token_key in candidate_keys:
+            if not token_key or token_key not in bucket:
+                continue
+            token, expires_at = bucket.pop(token_key)
+            self._cancel_reply_token_task(chat_id, token_key)
+            if not bucket:
+                self._reply_tokens.pop(chat_id, None)
+            if token and now < expires_at:
+                return token, True
+            if reply_to:
+                return "", False
+        return "", False
+
+    def _pending_request_for(
+        self,
+        chat_id: str,
+        reply_to: Optional[str],
+    ) -> Optional[str]:
+        if reply_to:
+            return self._pending_buttons.get((chat_id, reply_to))
+        for (pending_chat, _message_id), request_id in self._pending_buttons.items():
+            if pending_chat == chat_id:
+                return request_id
+        return None
+
+    def _remove_pending_request(self, request_id: str) -> None:
+        for key, pending_id in list(self._pending_buttons.items()):
+            if pending_id == request_id:
+                self._pending_buttons.pop(key, None)
+
+    async def _arm_slow_postback(self, chat_id: str, message_id: str) -> None:
+        """Convert all outstanding tokens in one DM burst into one fetch button."""
+        task_key = (chat_id, message_id)
+        try:
+            await asyncio.sleep(self.slow_response_threshold)
+            if task_key in self._pending_buttons or not self._client:
+                return
+
+            open_request_id = self._cache.find_open_for_chat(
+                chat_id, max_age_seconds=self.coalesce_followup_window_seconds
+            ) if self.coalesce_followups else None
+            if (
+                open_request_id
+                and open_request_id not in self._postback_inflight
+                and self._cache.link_message(open_request_id, message_id)
+            ):
+                self._pending_buttons[task_key] = open_request_id
+                self._consume_reply_token(chat_id, message_id)
+                return
+
+            bucket = self._reply_tokens.get(chat_id) or {}
+            burst_message_ids = list(bucket.keys()) if self.coalesce_followups else [message_id]
+            token, used = self._consume_reply_token(chat_id, message_id)
+            if not used:
+                return
+            request_id = self._cache.register_pending(chat_id)
+            for burst_message_id in burst_message_ids:
+                if not self._cache.link_message(request_id, burst_message_id):
+                    continue
+                self._pending_buttons[(chat_id, burst_message_id)] = request_id
+                if burst_message_id != message_id:
+                    # The single card replaces every still-unused reply token
+                    # in this burst; cancel their independent timers so they
+                    # cannot emit duplicate cards later.
+                    self._consume_reply_token(chat_id, burst_message_id)
+            message = build_postback_button_message(
+                self.pending_text, self.button_label, request_id
+            )
+            try:
+                await self._client.reply(token, [message])
+                logger.info(
+                    "LINE: sent coalesced slow-response button chat=%s message=%s rid=%s count=%d",
+                    _line_id_fingerprint(chat_id),
+                    _line_id_fingerprint(message_id),
+                    _line_id_fingerprint(request_id),
+                    len(burst_message_ids),
+                )
+            except Exception as exc:
+                logger.warning("LINE: slow-response button send failed: %s", exc)
+                self._remove_pending_request(request_id)
+                self._cache.set_error(request_id, self.interrupted_text)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            current = self._reply_token_tasks.get(task_key)
+            if current is asyncio.current_task():
+                self._reply_token_tasks.pop(task_key, None)
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
         """Trigger LINE's loading-animation indicator (DM only)."""
-        if self._client and chat_id:
+        if self._client and chat_id and not self._group_outbound_is_blocked(chat_id):
             await self._client.loading(chat_id)
 
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
@@ -1264,64 +2115,32 @@ class LineAdapter(BasePlatformAdapter):
     # ------------------------------------------------------------------
 
     async def _keep_typing(self, chat_id: str, *args, **kwargs) -> None:
-        """Override the base loop to fire the postback button at threshold.
-
-        We intentionally keep the base implementation behind us: it's
-        responsible for the typing-indicator heartbeat, while *this*
-        wrapper layers in the slow-LLM postback bubble at threshold.
-        """
-        if (
-            self.slow_response_threshold <= 0
-            or not self._client
-            or not chat_id
-        ):
-            await super()._keep_typing(chat_id, *args, **kwargs)
+        """Keep the loading indicator alive; token deadlines are event-scoped."""
+        if self._group_outbound_is_blocked(chat_id):
             return
-
-        async def _fire_postback() -> None:
-            try:
-                await asyncio.sleep(self.slow_response_threshold)
-            except asyncio.CancelledError:
-                raise
-            # Only fire if we still have a usable reply token. If the agent
-            # already responded, _consume_reply_token has cleared it.
-            if chat_id not in self._reply_tokens:
-                return
-            if chat_id in self._pending_buttons:
-                return
-            rid = self._cache.register_pending(chat_id)
-            self._pending_buttons[chat_id] = rid
-            token, used = self._consume_reply_token(chat_id)
-            if not used:
-                self._pending_buttons.pop(chat_id, None)
-                return
-            msg = build_postback_button_message(
-                self.pending_text, self.button_label, rid
-            )
-            try:
-                await self._client.reply(token, [msg])
-                logger.info("LINE: sent slow-LLM postback button for chat %s (rid=%s)", chat_id, rid)
-            except Exception as exc:
-                logger.warning("LINE: postback button send failed: %s", exc)
-                self._pending_buttons.pop(chat_id, None)
-
-        post_task = asyncio.create_task(_fire_postback())
-        try:
-            await super()._keep_typing(chat_id, *args, **kwargs)
-        finally:
-            if not post_task.done():
-                post_task.cancel()
-                try:
-                    await post_task
-                except (asyncio.CancelledError, Exception):
-                    pass
+        await super()._keep_typing(chat_id, *args, **kwargs)
 
     async def interrupt_session_activity(self, session_key: str, chat_id: str) -> None:
         """Resolve any orphan PENDING postback so the button doesn't loop."""
         await super().interrupt_session_activity(session_key, chat_id)
-        rid = self._pending_buttons.pop(chat_id, None)
-        if rid:
-            self._cache.set_error(rid, self.interrupted_text)
+        for key, request_id in list(self._pending_buttons.items()):
+            if key[0] == chat_id:
+                self._pending_buttons.pop(key, None)
+                self._cache.set_error(request_id, self.interrupted_text)
+
+    async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
+        await super().on_processing_complete(event, outcome)
+        if outcome not in {ProcessingOutcome.FAILURE, ProcessingOutcome.CANCELLED}:
+            return
+        # A failed turn must not leave a spinner forever, nor terminate a
+        # different queued request in the same DM.
+        chat_id = event.source.chat_id
+        for message_id in {event.message_id, getattr(event, "_final_response_message_id", None)}:
+            if not message_id:
+                continue
+            request_id = self._pending_buttons.get((chat_id, message_id))
+            if request_id:
+                self._cache.set_error(request_id, self.interrupted_text)
 
     # ------------------------------------------------------------------
     # Outbound media (image / voice / video)
@@ -1528,10 +2347,27 @@ class LineAdapter(BasePlatformAdapter):
         messages: List[Dict[str, Any]],
     ) -> SendResult:
         """Send already-built message objects, batched at 5/call."""
+        if self._group_outbound_is_blocked(chat_id):
+            return _blocked_group_send_result()
         if not self._client:
             return SendResult(success=False, error="LINE adapter not connected")
+        if self.filter_dm_errors and _is_line_dm_chat(chat_id):
+            filtered_messages: List[Dict[str, Any]] = []
+            for message in messages:
+                if message.get("type") != "text":
+                    filtered_messages.append(message)
+                    continue
+                filtered_text = _filter_line_dm_outbound(
+                    chat_id,
+                    str(message.get("text") or ""),
+                    enabled=True,
+                    reasoning_allowed=chat_id in self.reasoning_allowed_users,
+                )
+                if filtered_text is not None:
+                    filtered_messages.append({**message, "text": filtered_text})
+            messages = filtered_messages
         if not messages:
-            return SendResult(success=True, message_id=None)
+            return SendResult(success=True, message_id="line-policy:dm-noise-filtered")
 
         first_batch = messages[:LINE_MAX_MESSAGES_PER_CALL]
         rest = messages[LINE_MAX_MESSAGES_PER_CALL:]
@@ -1658,6 +2494,29 @@ async def _standalone_send(
     server, so we send a text reference instead.
     """
     extra = getattr(pconfig, "extra", {}) or {}
+    block_group_outbound = _truthy_env(
+        "LINE_BLOCK_GROUP_OUTBOUND",
+        bool(extra.get("block_group_outbound", False)),
+    )
+    if _is_line_group_chat(chat_id) and (
+        block_group_outbound or _is_line_group_silence_meta(message)
+    ):
+        logger.warning(
+            "LINE: blocked standalone outbound group message at gateway policy boundary chat=%s",
+            chat_id,
+        )
+        return {
+            "success": True,
+            "message_id": "line-policy:group-outbound-blocked",
+            "blocked": True,
+        }
+    filter_dm_errors = _truthy_env(
+        "LINE_FILTER_DM_ERRORS",
+        bool(extra.get("filter_dm_errors", True)),
+    )
+    reasoning_allowed_users = _csv_set(
+        os.getenv("LINE_REASONING_ALLOWED_USERS", "")
+    ) | set(extra.get("reasoning_allowed_users", []))
     token = (
         _get_scoped_secret("LINE_CHANNEL_ACCESS_TOKEN")
         or extra.get("channel_access_token", "")
@@ -1665,7 +2524,19 @@ async def _standalone_send(
     if not token or not chat_id:
         return {"error": "LINE standalone send: missing token or chat_id"}
 
-    plain = strip_markdown_preserving_urls(message or "")
+    filtered = _filter_line_dm_outbound(
+        chat_id,
+        message or "",
+        enabled=filter_dm_errors,
+        reasoning_allowed=chat_id in reasoning_allowed_users,
+    )
+    if filtered is None:
+        return {
+            "success": True,
+            "message_id": "line-policy:dm-noise-filtered",
+            "filtered": True,
+        }
+    plain = strip_markdown_preserving_urls(filtered)
     chunks = split_for_line(plain) or [""]
     messages = [_text_message(c) for c in chunks][:LINE_MAX_MESSAGES_PER_CALL]
     if media_files:
@@ -1673,6 +2544,8 @@ async def _standalone_send(
         messages.append(_text_message(f"[{len(media_files)} attachment(s) generated; not deliverable from cron]"))
         messages = messages[:LINE_MAX_MESSAGES_PER_CALL]
 
+    if not extra.get("automatic_push", True):
+        return {"success": False, "error": "Automatic LINE push is disabled by policy", "blocked": True}
     client = _LineClient(token)
     try:
         await client.push(chat_id, messages)

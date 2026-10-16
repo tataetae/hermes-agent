@@ -12,11 +12,13 @@ import sys
 import types
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from urllib.parse import quote, unquote
 
 import pytest
 
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageType, SendResult
+from gateway.platforms.base import BasePlatformAdapter, SendResult
+from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, build_session_key
 
@@ -82,6 +84,7 @@ async def test_base_adapter_routes_voice_tagged_telegram_ogg_media_tag_to_voice_
         chat_id="chat-1",
         audio_path=str(media_file),
         metadata={"notify": True},
+        is_voice=True,
     )
     adapter.send_document.assert_not_awaited()
 
@@ -235,11 +238,12 @@ async def test_queued_followup_delivery_strips_media_tag_from_text_and_sends_ima
     adapter.send.assert_awaited_once_with(
         "chat-1",
         "Quote here",
+        reply_to=event.message_id,
         metadata={"thread_id": "topic-1"},
     )
     adapter.send_multiple_images.assert_awaited_once_with(
         chat_id="chat-1",
-        images=[(f"file://{media_file.as_posix()}", "")],
+        images=[(f"file://{quote(str(media_file))}", "")],
         metadata={"thread_id": "topic-1"},
     )
 
@@ -285,11 +289,12 @@ async def test_queued_followup_delivery_reuses_routing_metadata_for_media(
     adapter.send.assert_awaited_once_with(
         "chat-1",
         "Threaded image",
+        reply_to=event.message_id,
         metadata=routing_metadata,
     )
     adapter.send_multiple_images.assert_awaited_once_with(
         chat_id="chat-1",
-        images=[(f"file://{media_file.as_posix()}", "")],
+        images=[(f"file://{quote(str(media_file))}", "")],
         metadata=routing_metadata,
     )
 
@@ -326,6 +331,7 @@ async def test_queued_followup_delivery_keeps_remote_image_url_in_text():
     adapter.send.assert_awaited_once_with(
         "chat-1",
         response,
+        reply_to=event.message_id,
         metadata={"thread_id": "topic-1"},
     )
     adapter.send_multiple_images.assert_not_awaited()
@@ -369,6 +375,7 @@ async def test_queued_followup_delivery_keeps_bare_local_path_in_text(
     adapter.send.assert_awaited_once_with(
         "chat-1",
         response,
+        reply_to=event.message_id,
         metadata={"thread_id": "topic-1"},
     )
     adapter.send_multiple_images.assert_not_awaited()
@@ -408,6 +415,7 @@ async def test_queued_followup_delivery_preserves_protected_media_example():
     adapter.send.assert_awaited_once_with(
         "chat-1",
         response,
+        reply_to=event.message_id,
         metadata={"thread_id": "topic-1"},
     )
     adapter.send_multiple_images.assert_not_awaited()
@@ -477,8 +485,7 @@ class _QueuedMediaCaptureAdapter(BasePlatformAdapter):
     async def send_multiple_images(self, chat_id, images, metadata=None, human_delay=0.0):
         for image_url, _alt in images:
             path = image_url
-            if path.startswith("file://"):
-                path = path[len("file://"):]
+            path = path.removeprefix("file://")
             self.images.append({"chat_id": chat_id, "image_path": path, "metadata": metadata})
 
     async def get_chat_info(self, chat_id):
@@ -492,7 +499,7 @@ class _QueuedMediaAgent:
     def __init__(self, **kwargs):
         self.tools = []
 
-    def run_conversation(self, message, conversation_history=None, task_id=None):
+    def run_conversation(self, message, conversation_history=None, task_id=None, **kwargs):
         type(self).calls += 1
         if type(self).calls == 1:
             return {
@@ -518,11 +525,11 @@ async def test_queued_resend_branch_delivers_media_and_preserves_protected_examp
     _QueuedMediaAgent.first_response = f"Quote here\nMEDIA:{media_file}\n{protected}"
 
     fake_dotenv = types.ModuleType("dotenv")
-    setattr(fake_dotenv, "load_dotenv", lambda *args, **kwargs: None)
+    fake_dotenv.load_dotenv = lambda *args, **kwargs: None
     monkeypatch.setitem(sys.modules, "dotenv", fake_dotenv)
 
     fake_run_agent = types.ModuleType("run_agent")
-    setattr(fake_run_agent, "AIAgent", _QueuedMediaAgent)
+    fake_run_agent.AIAgent = _QueuedMediaAgent
     monkeypatch.setitem(sys.modules, "run_agent", fake_run_agent)
 
     adapter = _QueuedMediaCaptureAdapter()
@@ -577,6 +584,6 @@ async def test_queued_resend_branch_delivers_media_and_preserves_protected_examp
     assert first_texts, f"expected queued resend of first response, got: {adapter.sent!r}"
     assert f"MEDIA:{media_file}" not in first_texts[0]
     assert "`MEDIA:/tmp/example.png`" in first_texts[0]
-    assert any(str(media_file) in img["image_path"] for img in adapter.images), (
+    assert any(str(media_file) in unquote(img["image_path"]) for img in adapter.images), (
         f"expected native image delivery via queued resend, got: {adapter.images!r}"
     )
