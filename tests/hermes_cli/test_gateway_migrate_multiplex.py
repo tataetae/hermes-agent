@@ -403,8 +403,11 @@ def test_serves_profile_prefix_is_read_from_adapter_classes():
     assert gm.platform_serves_profile_prefix("webhook") is True
     # Every adapter that binds through shared_ingress.bind_listener is served at /p/<profile>/
     # for a secondary, so migrate must report it as a notice, never a blocker.
-    for platform in ("sms", "line", "teams", "bluebubbles", "whatsapp_cloud", "msgraph_webhook"):
+    for platform in ("sms", "teams", "bluebubbles", "whatsapp_cloud", "msgraph_webhook"):
         assert gm.platform_serves_profile_prefix(platform) is True, platform
+    # Clara retains its dedicated LINE listener and burst-card adapter. It binds
+    # its own port; never advertise unsupported shared ingress during migration.
+    assert gm.platform_serves_profile_prefix("line") is False
     # An outbound-only adapter never declares it (and never needs to).
     assert gm.platform_serves_profile_prefix("telegram") is False
 
