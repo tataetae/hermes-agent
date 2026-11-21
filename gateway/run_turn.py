@@ -2850,10 +2850,26 @@ class GatewayTurnMixin:
                     _stream_consumer.on_delta(content)
             return False
 
+        # A proxied turn is ONE long HTTP response, and three different clocks used to be
+        # conflated into a single 30-minute sock_read with no total cap:
+        #   * transport silence — the remote emits SSE keepalives every few seconds
+        #     (HERMES_SSE_KEEPALIVE_SECONDS, 5 s by default), so silence this long is a dead
+        #     socket, not a slow prefill;
+        #   * completion-data silence — the socket is still alive (keepalives flow) but no
+        #     `data:` frame has arrived since the answer finished. That is the "upstream
+        #     finished but never sent [DONE]" shape: the turn is over, yet the caller sits on
+        #     the socket until the old 30-minute window expired;
+        #   * stream age — bound the whole response so a half-open connection is not held for
+        #     hours; the next turn reconnects.
+        _STREAM_STALL_SECONDS = 180
+        _STREAM_DATA_IDLE_SECONDS = 180
+        _STREAM_MAX_AGE_SECONDS = 90 * 60
+
         try:
             # sock_connect bounds the TCP connect phase so an unreachable proxy host
             # (DNS fail, firewall, remote down) fails fast instead of hanging on the OS default.
-            _timeout = ClientTimeout(total=0, sock_read=1800, sock_connect=30)
+            _timeout = ClientTimeout(total=_STREAM_MAX_AGE_SECONDS, sock_read=_STREAM_STALL_SECONDS,
+                                     sock_connect=30)
             async with _AioClientSession(timeout=_timeout) as session:
                 async with session.post(f"{proxy_url}/v1/chat/completions", json=body, headers=headers) as resp:
                     if resp.status != 200:

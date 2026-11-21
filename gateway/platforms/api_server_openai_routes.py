@@ -8,6 +8,7 @@ module (top-level import = cycle), and lazy lookup keeps ``patch("...api_server.
 
 import asyncio
 import json
+import os
 import logging
 import re
 import time
@@ -649,6 +650,15 @@ class OpenAICompatRoutesMixin:
         except Exception:
             return _error_response("Invalid JSON in request body", 400)
         from gateway.platforms.api_server import _request_relay_metadata
+        # Absolute ceiling on requested output length. Clients (the desktop app in particular)
+        # ask for max_tokens = whole remaining context, which lets one turn generate for hours.
+        # HERMES_MAX_OUTPUT_TOKENS caps it; 0 leaves the client value alone.
+        _cap = int(os.environ.get("HERMES_MAX_OUTPUT_TOKENS", "0") or 0)
+        if _cap > 0:
+            for _key in ("max_tokens", "max_completion_tokens"):
+                _v = body.get(_key)
+                if isinstance(_v, int) and _v > _cap:
+                    body[_key] = _cap
         relay_metadata = _request_relay_metadata(body)
         messages = body.get("messages")
         if not messages or not isinstance(messages, list):

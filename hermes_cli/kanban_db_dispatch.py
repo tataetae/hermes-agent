@@ -2240,6 +2240,11 @@ def _tick_spawn_budget(
         if spawn_budget is None or spawn_budget > remaining:
             spawn_budget = remaining
 
+    # Owner instruction, 1 November 2026: this host pages (256 GB swap, swappiness 100), so the
+    # MemAvailable/MemTotal ratio is not a reason to hold the board. HERMES_KANBAN_IGNORE_MEMORY_PRESSURE=1
+    # lifts the guard entirely; without it the original behaviour is unchanged.
+    if os.environ.get("HERMES_KANBAN_IGNORE_MEMORY_PRESSURE", "").strip().lower() in ("1", "true", "yes", "on"):
+        return True, spawn_budget
     # Memory-pressure guard: a static cap can't see the host's actual state.
     # critical -> spawn nothing this tick; elevated -> at most one new worker.
     # Reclaim/promotion already ran, so bookkeeping stays live; deferred tasks

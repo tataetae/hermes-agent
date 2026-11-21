@@ -234,7 +234,9 @@ MAX_STORED_RESPONSES = 100
 MAX_REQUEST_BYTES = 10_000_000  # 10 MB — accommodates long agent conversations with tool calls
 # Send a comment before remote API clients' common 20-second idle deadline.
 # This constant is shared by OpenAI chat/Responses and native session SSE.
-CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS = 10.0
+CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS = float(
+    os.environ.get("HERMES_SSE_KEEPALIVE_SECONDS", "10")
+)
 API_SERVER_HEARTBEAT_SECONDS = 30.0
 API_SERVER_LATENCY_SAMPLE_LIMIT = 512
 MAX_NORMALIZED_TEXT_LENGTH = 65_536  # 64 KB cap for normalized content parts
@@ -659,15 +661,41 @@ def _request_turn_author(body: dict[str, Any]) -> Optional[dict[str, Any]]:
 _USAGE_TOKEN_KEYS = ("input_tokens", "output_tokens", "total_tokens")
 
 
-def _chat_usage_payload(usage: dict[str, Any]) -> dict[str, int]:
-    """OpenAI Chat Completions ``usage`` block (prompt/completion/total) from the agent's usage."""
+def _cache_detail(usage: dict[str, Any]) -> dict[str, int]:
+    """The cache-read/write counts the agent's terminal usage already carries, or {} when it has none.
+
+    The terminal usage event has reported ``cache_read_tokens``/``cache_write_tokens`` since #102101,
+    but the OpenAI-shaped payloads dropped them, so a local turn whose prompt was almost entirely
+    reused still looked like a 0% cache hit: the WebUI prints "Cache: --" and the insights card says
+    the hit rate is unknown. Passing them through is the whole fix.
+    """
+    cached = int(usage.get("cache_read_tokens", 0) or 0)
+    written = int(usage.get("cache_write_tokens", 0) or 0)
+    detail = {}
+    if cached:
+        detail["cached_tokens"] = cached
+    if written:
+        detail["cache_write_tokens"] = written
+    return detail
+
+
+def _chat_usage_payload(usage: dict[str, Any]) -> dict[str, Any]:
+    """OpenAI Chat Completions ``usage`` block (prompt/completion/total + prompt cache detail)."""
     values = (usage.get(key, 0) for key in _USAGE_TOKEN_KEYS)
-    return dict(zip(("prompt_tokens", "completion_tokens", "total_tokens"), values))
+    payload: dict[str, Any] = dict(zip(("prompt_tokens", "completion_tokens", "total_tokens"), values))
+    detail = _cache_detail(usage)
+    if detail:
+        payload["prompt_tokens_details"] = detail
+    return payload
 
 
-def _responses_usage_payload(usage: dict[str, Any]) -> dict[str, int]:
-    """OpenAI Responses ``usage`` block from the agent's usage dict."""
-    return {key: usage.get(key, 0) for key in _USAGE_TOKEN_KEYS}
+def _responses_usage_payload(usage: dict[str, Any]) -> dict[str, Any]:
+    """OpenAI Responses ``usage`` block from the agent's usage dict (+ input cache detail)."""
+    payload: dict[str, Any] = {key: usage.get(key, 0) for key in _USAGE_TOKEN_KEYS}
+    detail = _cache_detail(usage)
+    if detail:
+        payload["input_tokens_details"] = detail
+    return payload
 
 
 async def _abandon_agent_task(
@@ -1483,7 +1511,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         """Headers for an SSE StreamResponse prepared inside a handler: the CORS middleware only
         touches the response after the handler returns, by which point ``prepare()`` has already
         flushed the head, so CORS must be resolved up front (#72892, #6358)."""
-        headers = {"Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+        headers = {"Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+                   # Some phone stacks and proxies re-compress or hold a kept-alive body; both turn a
+                   # token stream into bursts. Pin identity encoding and keep the connection open.
+                   "Content-Encoding": "identity", "Connection": "keep-alive"}
         headers.update(self._cors_headers_for_origin(request.headers.get("Origin", "")) or {})
         if extra:
             headers.update(extra)

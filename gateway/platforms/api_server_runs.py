@@ -110,7 +110,7 @@ def _tool_completed_preview(result: Any, redact_sensitive_text: Callable[..., st
 
 
 _RUN_STREAM_SUBSCRIBER_OVERFLOW = object()
-_RUN_STREAM_WRITE_TIMEOUT = 5.0
+_RUN_STREAM_WRITE_TIMEOUT = float(os.environ.get("HERMES_SSE_WRITE_TIMEOUT", "30"))
 
 
 class _RunStream:
