@@ -70,6 +70,31 @@ def build_kanban_policy(connection, params, config):
                    request_json=json.dumps(request, sort_keys=True), kanban_json=json.dumps(context)), private
 
 
+def _worker_task_prompt(params: dict, context: dict) -> str:
+    """The worker's opening prompt for a kanban card.
+
+    Clara: a retry of a failed attempt keeps its workspace. Without the retry
+    guidance the worker re-discovers the context from scratch and repeats work
+    the card already records.
+    """
+    text = f'work kanban task {params["task_id"]}'
+    try:
+        from hermes_cli.kanban_db_connect import connect_closing
+        from hermes_cli import kanban_db as kb
+        with connect_closing(Path(context['db'])) as conn:
+            task = kb.get_task(conn, params['task_id'])
+            if task is not None and task.consecutive_failures:
+                text += (
+                    ". This is a retry with a preserved workspace: inspect the current "
+                    "git diff first, continue or repair the existing work immediately, "
+                    "and do not repeat broad context discovery already recorded on the "
+                    "card. End by calling kanban_complete, kanban_request_review, or "
+                    "kanban_block; plain text is not a terminal callback.")
+    except Exception:
+        pass
+    return text
+
+
 async def run_task(connection, params):
     if not connection.native_owner or 'session:create' not in connection.actor.capabilities:
         raise AuthorityRefusal('permission_denied')
@@ -139,7 +164,7 @@ async def run_task(connection, params):
     # so the store returns the original receipt instead of admission_conflict.
     committed = None if saved is None else await asyncio.to_thread(store.admissions.find,
         principal_id=connection.actor.subject, session_id=ref.session_id, request_id=request_id)
-    payload: dict = {'text': f'work kanban task {params["task_id"]}'}
+    payload: dict = {'text': _worker_task_prompt(params, context)}
     if committed is None or 'finite' in committed.payload:
         payload['finite'] = True
     # The dispatcher's trusted producer marker (#134889 KB-8): nobody waits on a card attempt, so one
