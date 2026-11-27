@@ -31,7 +31,7 @@ from agent.error_classifier import (
     _extract_status_code)
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
 from agent.errors import EmptyStreamError
-from agent.chat_completion_local import _streams_llamacpp, stale_giveup
+from agent.chat_completion_local import _streams_llamacpp, _streams_prompt_progress, stale_giveup
 from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.chat_completion_stream_monitor import StreamingWaitMonitor, StreamLifetimeExceeded
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
@@ -2651,7 +2651,7 @@ class _StreamingCall(StreamingWaitMonitor):
         self.provider_tool_in_flight = {"yes": False}
         # Last REAL chunk; the monitor detects SSE-ping-only connections with it.
         self.last_chunk_time = {"t": time.time()}
-        self.prompt_progress = {"progress": None, "t": 0.0}  # latest llama-server prompt progress
+        self.prompt_progress = {"progress": None, "t": 0.0, "queue": None}  # the latest prompt progress (and the engine's queue)
         # Shared by the socket read timeout (``_stream_timeouts``) and the stale
         # detector (``_resolve_stale_timeout``); None until resolved.
         self._stream_stale_timeout = None
@@ -2798,13 +2798,24 @@ class _StreamingCall(StreamingWaitMonitor):
             diag["bytes"] = int(diag.get("bytes", 0)) + _estimate_chunk_bytes(chunk)
 
     def _take_chunk(self, diag, chunk, llamacpp: bool) -> bool:
-        """Count a real chunk; a llama-server prompt-progress chunk (True) is liveness, no first token."""
+        """Count a real chunk; a prompt-progress chunk (True) is liveness, no first token.
+
+        ``llamacpp`` here means "the endpoint streams prompt-progress chunks": the managed
+        llama-server, or an engine that advertises it in /props. Such a chunk is a sign of life
+        (the server is reading a long prompt), so it must NOT start the first-token clock - but it
+        MUST reset the stall timer, or a healthy prefill looks like a dead endpoint."""
         progress = prompt_progress(chunk) if llamacpp else None
         if progress is None:
             self._count_chunk(diag, chunk)
             return False
         self.last_chunk_time["t"] = now = time.time()
         self.prompt_progress["progress"], self.prompt_progress["t"] = progress, now
+        # the engine's queue, when it sends it with the progress (Strata does): how many requests
+        # wait for a slot, and what the slots hold.  The wait notice can then say "6 requests ahead
+        # of you" instead of showing a spinner for minutes.
+        queue = chunk.get("queue") if isinstance(chunk, dict) else None
+        if isinstance(queue, dict):
+            self.prompt_progress["queue"] = queue
         self.agent._touch_activity("model reading the prompt")
         return True
 
@@ -2988,7 +2999,7 @@ class _StreamingCall(StreamingWaitMonitor):
         detail_watch = RunawayStreamWatch()
         runaway = None
 
-        llamacpp = _streams_llamacpp(self.agent)
+        llamacpp = _streams_prompt_progress(self.agent)
 
         def _open_stream(next_api_kwargs: dict[str, Any]):
             timeout = _httpx.Timeout(connect=conn_cap, read=read_timeout, write=base_timeout, pool=conn_cap)

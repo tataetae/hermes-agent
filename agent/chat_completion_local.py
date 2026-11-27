@@ -36,6 +36,29 @@ def stale_giveup() -> int:
     return env_int("HERMES_STREAM_STALE_GIVEUP", 5)
 
 
+def _streams_prompt_progress(agent) -> bool:
+    """True when the agent's endpoint streams llama.cpp-style prompt-progress chunks.
+
+    The managed llama-server does. A self-hosted engine does too when it advertises it in
+    ``/props`` (Strata does: the PP line it prints while it reads a long prompt becomes a chunk
+    with a ``prompt_progress`` field when the client asks for ``return_progress``).
+
+    It matters twice over: the progress chunk is a SIGN OF LIFE, so the stall timer does not
+    kill a healthy request that is busy prefilling a 250k-token context, and it is what lets the
+    wait be shown ("reading the prompt, 42 %") instead of looking like a hang.
+    """
+    if _streams_llamacpp(agent):
+        return True
+    base_url = str(getattr(agent, "base_url", "") or "")
+    if not base_url:
+        return False
+    from agent.endpoint_prompt_progress import supports_prompt_progress
+
+    key = getattr(agent, "api_key", "")
+    key = key if isinstance(key, str) else ""
+    return supports_prompt_progress(base_url, key)
+
+
 def _local_server_answers(agent) -> bool:
     """True when the llama-server behind *agent* answers ``/health`` within a few seconds."""
     parts = urlsplit(str(getattr(agent, "base_url", "") or ""))

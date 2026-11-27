@@ -166,8 +166,15 @@ class StreamingWaitMonitor:
         percent = prompt_progress_percent(state["progress"])
         m.wait_notice_started_ts = None  # The prompt-progress line owns the display.
         m.wait_notice.reset()
+        # the engine's queue, when it sends it with the progress: a chat that waits behind
+        # 30 other requests should be told so, not left looking like a hang.
+        queue = state.get("queue") or {}
+        waiting = queue.get("waiting") if isinstance(queue, dict) else None
+        tail = ""
+        if isinstance(waiting, int) and waiting > 0:
+            tail = f" · {waiting} request{'s' if waiting != 1 else ''} ahead"
         self.agent._emit_wait_notice(
-            f"⚙ processing prompt — {percent}%" if percent is not None else "⚙ processing prompt")
+            (f"⚙ processing prompt — {percent}%" if percent is not None else "⚙ processing prompt") + tail)
         m.load_notice_shown, m.load_notice_misses, m.last_heartbeat = True, 0, now
         return True
 
