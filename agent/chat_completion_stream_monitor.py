@@ -184,7 +184,10 @@ class StreamingWaitMonitor:
         # orders them oldest-first, so this chat's own row is its place in the queue.
         position, depth = queue_position(queue_view(base_url),
                                          getattr(self.agent, "session_id", "") or "")
-        ahead = position - 1 if position else depth
+        # The requests ahead of this chat: the ones queued before it PLUS the slots that are
+        # busy now (they have to finish first).
+        busy = int((live or {}).get("busy_slots") or 0)
+        ahead = position - 1 + busy if position else depth
         if not ahead and isinstance(waiting, int) and waiting > 0:
             ahead = waiting
         remaining = None
