@@ -12,7 +12,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from agent.local_prompt_progress import prompt_progress, prompt_progress_percent, with_prompt_progress
+from agent.local_prompt_progress import (prompt_progress, prompt_progress_is_global,
+                                        prompt_progress_percent, with_prompt_progress)
 
 
 def _delta(**fields):
@@ -65,6 +66,14 @@ class TestPromptProgressHelpers:
         assert prompt_progress_percent({"total": 200, "processed": 50}) == 25
         assert prompt_progress_percent({"total": 0, "processed": 50}) is None
         assert prompt_progress_percent({"total": "x"}) is None
+
+    def test_another_requests_read_has_no_percentage(self):
+        # A batched server reads one prompt at a time for the whole engine and flags the
+        # chunk when that read is not this request's: its percentage is another chat's.
+        progress = {"total": 327220, "processed": 322609, "global": True}
+        assert prompt_progress_is_global(progress) is True
+        assert prompt_progress_percent(progress) is None
+        assert prompt_progress_is_global({"total": 10, "processed": 5}) is False
 
 
 def _local_agent(provider="llamacpp", base_url="http://127.0.0.1:18434/v1"):
@@ -229,6 +238,15 @@ class TestPromptProgressNotice:
         mon.clients.diag["first_chunk_at"] = 52.0
         assert mon._show_prompt_progress(53.0) is False
         mon.agent._emit_wait_notice.assert_called_with("")
+
+    def test_another_requests_read_is_named_and_gets_no_percentage(self):
+        mon = self._monitor()
+        mon.prompt_progress = {"progress": {"total": 327220, "processed": 322609, "global": True},
+                               "t": 50.0}
+        assert mon._show_prompt_progress(51.0) is True
+        text = mon.agent._emit_wait_notice.call_args[0][0]
+        assert text.startswith("⚙ processing prompt — the engine is reading another request's prompt")
+        assert "%" not in text
 
 
 class TestLocalStaleBreakerReset:

@@ -147,7 +147,8 @@ class StreamingWaitMonitor:
         """Prompt progress straight from the stream's own progress chunks (llama-server with
         ``return_progress``), at most once a second until the first token. Clears the line
         when the first token arrives. True when it showed progress."""
-        from agent.local_prompt_progress import prompt_progress_percent
+        from agent.local_engine_state import engine_state, queue_position, queue_view, wait_estimate
+        from agent.local_prompt_progress import prompt_progress_is_global, prompt_progress_percent
 
         m = self._mon
         state = getattr(self, "prompt_progress", None)
@@ -163,18 +164,46 @@ class StreamingWaitMonitor:
         if now - state["t"] > 60.0 or now - m.last_load_poll < 1.0:
             return False
         m.last_load_poll = now
-        percent = prompt_progress_percent(state["progress"])
+        progress = state["progress"]
+        # A batched server reads one prompt at a time for the whole engine and flags the
+        # chunk when that read is not this request's.  Another chat's percentage must not
+        # be shown as this one's, so it is named as what it is.
+        own = not prompt_progress_is_global(progress)
+        percent = prompt_progress_percent(progress)
         m.wait_notice_started_ts = None  # The prompt-progress line owns the display.
         m.wait_notice.reset()
         # the engine's queue, when it sends it with the progress: a chat that waits behind
         # 30 other requests should be told so, not left looking like a hang.
         queue = state.get("queue") or {}
         waiting = queue.get("waiting") if isinstance(queue, dict) else None
+        base_url = getattr(self.agent, "base_url", "") or ""
+        # the engine's own numbers, for the estimate: how deep the queue is and how long a
+        # request takes on average.  None when the engine cannot be reached.
+        live = engine_state(base_url, getattr(self.agent, "api_key", "") or "")
+        # how many requests are ahead of THIS chat: the clamp proxy names the chats and
+        # orders them oldest-first, so this chat's own row is its place in the queue.
+        position, depth = queue_position(queue_view(base_url),
+                                         getattr(self.agent, "session_id", "") or "")
+        ahead = position - 1 if position else depth
+        if not ahead and isinstance(waiting, int) and waiting > 0:
+            ahead = waiting
+        remaining = None
+        if own:
+            try:
+                remaining = max(0, int(progress.get("total") or 0) - int(progress.get("processed") or 0))
+            except (TypeError, ValueError):
+                remaining = None
+        estimate = wait_estimate(live, ahead=ahead, remaining_tokens=remaining)
         tail = ""
-        if isinstance(waiting, int) and waiting > 0:
-            tail = f" · {waiting} request{'s' if waiting != 1 else ''} ahead"
-        self.agent._emit_wait_notice(
-            (f"⚙ processing prompt — {percent}%" if percent is not None else "⚙ processing prompt") + tail)
+        if ahead:
+            tail += f" · {ahead} request{'s' if ahead != 1 else ''} ahead"
+        if estimate:
+            tail += f" · ~{estimate}"
+        if own:
+            head = f"⚙ processing prompt — {percent}%" if percent is not None else "⚙ processing prompt"
+        else:
+            head = "⚙ processing prompt — the engine is reading another request's prompt"
+        self.agent._emit_wait_notice(head + tail)
         m.load_notice_shown, m.load_notice_misses, m.last_heartbeat = True, 0, now
         return True
 

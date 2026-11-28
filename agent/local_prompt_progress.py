@@ -63,8 +63,26 @@ def _count(progress: dict, key: str) -> Optional[int]:
         return None
 
 
+def prompt_progress_is_global(progress: dict) -> bool:
+    """True when the progress line describes ANOTHER request's read, not this one's.
+
+    A server that reads one prompt at a time for a whole batch (Strata does: the batch's
+    control lines are taken one request at a time) publishes that read as ONE engine-wide
+    line, and flags the chunk it sends when the line is not about this request.  A
+    percentage read from such a line would be another chat's progress shown as this one's,
+    so it is not a percentage for this request.
+    """
+    return bool(progress.get("global"))
+
+
 def prompt_progress_percent(progress: dict) -> Optional[int]:
-    """Share of the prompt the server has read, 0-100, or None without a usable total."""
+    """Share of THIS request's prompt the server has read, 0-100, or None.
+
+    None without a usable total, and None for another request's read (``global``): the
+    engine publishes one read for the whole batch, and its share is not this request's.
+    """
+    if prompt_progress_is_global(progress):
+        return None
     try:
         total = int(progress.get("total") or 0)
         processed = int(progress.get("processed") or 0)
