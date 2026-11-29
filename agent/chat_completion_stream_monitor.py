@@ -202,6 +202,17 @@ class StreamingWaitMonitor:
             tail += f" · {ahead} request{'s' if ahead != 1 else ''} ahead"
         if estimate:
             tail += f" · ~{estimate}"
+        # how much of THIS prompt the engine reused from the conversation cache: the answer to
+        # "is this a re-prefill?" (a cold read says 0 % cached and takes minutes).
+        if own and "cache" in progress:
+            try:
+                total_p = int(progress.get("total") or 0)
+                cached_p = int(progress.get("cache") or 0)
+            except (TypeError, ValueError):
+                total_p = cached_p = 0
+            if total_p > 0:
+                share = max(0, min(100, round(100 * cached_p / total_p)))
+                tail += f" · {share}% cached"
         if own:
             head = f"⚙ processing prompt — {percent}%" if percent is not None else "⚙ processing prompt"
         else:

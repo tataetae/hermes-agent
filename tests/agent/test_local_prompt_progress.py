@@ -239,6 +239,21 @@ class TestPromptProgressNotice:
         assert mon._show_prompt_progress(53.0) is False
         mon.agent._emit_wait_notice.assert_called_with("")
 
+    def test_the_notice_says_how_much_of_the_prompt_was_cached(self):
+        mon = self._monitor()
+        mon.prompt_progress = {"progress": {"total": 173126, "cache": 169380, "processed": 173126},
+                               "t": 50.0}
+        assert mon._show_prompt_progress(51.0) is True
+        text = mon.agent._emit_wait_notice.call_args[0][0]
+        assert text.startswith("⚙ processing prompt — 100%")
+        assert "98% cached" in text
+
+    def test_no_cached_share_without_the_engines_number(self):
+        mon = self._monitor()
+        mon.prompt_progress = {"progress": {"total": 1000, "processed": 400}, "t": 50.0}
+        mon._show_prompt_progress(51.0)
+        assert mon.agent._emit_wait_notice.call_args[0][0] == "⚙ processing prompt — 40%"
+
     def test_another_requests_read_is_named_and_gets_no_percentage(self):
         mon = self._monitor()
         mon.prompt_progress = {"progress": {"total": 327220, "processed": 322609, "global": True},
