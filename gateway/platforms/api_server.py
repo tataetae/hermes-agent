@@ -31,6 +31,32 @@ from typing import Any, Dict, List, Optional, Tuple
 _PROFILE_REJECTED = object()
 
 
+# The user opened a conversation: the engine's conversation cache holds the parked copy of it, and
+# a copy that was paged out to the NVMe swap costs 10-40 s to read back (and one that was never
+# parked costs a 2-3 minute cold read - measured on this box).  The clamp proxy holds the
+# conversation's head; it replays it to the engine, which pages the parked copy back in WHILE THE
+# USER READS.  The next turn is then a RAM-speed copy.
+#
+# Best effort and fire-and-forget: a failure here must never affect the response.
+_WARM_SESSION_URL = os.environ.get("STRATA_WARM_URL", "http://127.0.0.1:8081/warm")
+
+
+async def warm_session_in_engine(session_id: str) -> None:
+    """Ask the local engine to warm this conversation's parked copy. Never raises."""
+    if not session_id:
+        return
+    try:
+        import aiohttp
+        payload = json.dumps({"session_id": session_id}).encode()
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=timeout) as client:
+            async with client.post(_WARM_SESSION_URL, data=payload,
+                                   headers={"Content-Type": "application/json"}) as response:
+                await response.read()
+    except Exception:   # a warm hint is best effort
+        pass
+
+
 def _prefix_names_served_profile(profile: str) -> bool:
     """True when a /p/<profile>/ prefix names the profile this gateway serves. Fail closed: a
     single-profile gateway answering /p/<x>/ served the owner's toolsets under another URL."""
@@ -2836,6 +2862,12 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         messages = await store.aio.messages.read_transcript(resolved_id, TranscriptRead(
             view=TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE, limit=limit, offset=offset,
             latest=latest_page, include_lineage=True))
+        # The user opened this conversation: warm it in the engine, so the next turn is a
+        # RAM-speed copy instead of a 2-3 minute cold read (the parked copy is in the NVMe swap).
+        try:
+            asyncio.create_task(warm_session_in_engine(resolved_id))
+        except Exception:  # noqa: BLE001 - a warm hint is best effort
+            pass
         return web.json_response({
             "object": "list", "session_id": resolved_id,
             "data": [self._message_response(m.as_wire_row()) for m in messages],
