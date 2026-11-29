@@ -2866,7 +2866,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         # RAM-speed copy instead of a 2-3 minute cold read (the parked copy is in the NVMe swap).
         try:
             asyncio.create_task(warm_session_in_engine(resolved_id))
-        except Exception:  # noqa: BLE001 - a warm hint is best effort
+        except Exception:   # a warm hint is best effort
             pass
         return web.json_response({
             "object": "list", "session_id": resolved_id,
