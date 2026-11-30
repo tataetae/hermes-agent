@@ -12,8 +12,10 @@ yield ``None``, and the caller then omits the estimate rather than showing a wro
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
+import urllib.error
 import urllib.request
 from typing import Any, Optional
 
@@ -25,6 +27,25 @@ _QUEUE_TTL_S = 5.0
 _lock = threading.Lock()
 _cache: dict[str, tuple[float, Optional[dict[str, Any]]]] = {}
 _queue_cache: dict[str, tuple[float, Optional[dict[str, Any]]]] = {}
+
+
+def _local_engine_key() -> str:
+    """The engine's bearer key, for the case where the caller has none.
+
+    The chat path is a *local* provider, so the key lives on this box: ``STRATA_API_KEY`` in
+    the environment, else the first entry of ``~/.config/opencode/strata.key`` (the engine
+    accepts a comma-separated list; a bearer token is ONE value).  Without this the /metrics
+    probe answered 401 and the wait notice fell back to the generic "waiting on provider"
+    even though the engine was right there.
+    """
+    key = (os.environ.get("STRATA_API_KEY") or "").strip()
+    if key:
+        return key.split(",")[0].strip()
+    try:
+        with open(os.path.expanduser("~/.config/opencode/strata.key"), encoding="utf-8") as fh:
+            return fh.read().strip().split(",")[0].strip()
+    except OSError:
+        return ""
 
 
 def _metrics_url(base_url: str) -> str:
@@ -96,11 +117,23 @@ def engine_state(base_url: str, api_key: str = "", timeout: float = 3.0) -> Opti
     state: Optional[dict[str, Any]] = None
     try:
         headers = {"Accept": "application/json"}
-        if isinstance(api_key, str) and api_key:
-            headers["Authorization"] = "Bearer " + api_key
+        key = api_key if isinstance(api_key, str) and api_key else _local_engine_key()
+        if key:
+            headers["Authorization"] = "Bearer " + key
         request = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            payload = json.loads(response.read().decode())
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                payload = json.loads(response.read().decode())
+        except urllib.error.HTTPError as exc:
+            # A 401 means the key the caller passed is not the engine's (the chat provider's key is
+            # the gateway's, not `strata`'s).  The engine key is on this box: retry once with it.
+            local = _local_engine_key()
+            if exc.code in (401, 403) and local and local != key:
+                headers["Authorization"] = "Bearer " + local
+                with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as response:
+                    payload = json.loads(response.read().decode())
+            else:
+                raise
         if isinstance(payload, dict):
             state = _summarise(payload)
     except Exception:

@@ -1537,10 +1537,39 @@ def compute_error_backoff(
     # (rewritten by the next frame, cleared on recovery), so it names the wait on every retry
     # without adding transcript chatter. The reset window belongs here too: during the wait this
     # line is where the user learns whether to sit it out or switch models.
+    # For the LOCAL engine the generic "waiting on provider" hides the real wait: the engine's
+    # own queue.  Show what it is doing, how many are ahead and the estimate (same source as the
+    # /queue view); fail-open to the generic text.  Phrased "waiting on the local engine" so the
+    # desktop's provider-wait parser still recognises it.
+    _engine_reason = ""
+    if not _reset and not _free_busy:
+        try:
+            _burl = str(getattr(agent, "base_url", "") or "")
+            if ":8081" in _burl or "strata" in str(getattr(agent, "provider", "")).lower():
+                from agent.local_engine_state import engine_state, queue_view, queue_position, wait_estimate
+                _live = engine_state(_burl, getattr(agent, "api_key", "") or "")
+                if _live:
+                    _pos, _depth = queue_position(queue_view(_burl), getattr(agent, "session_id", "") or "")
+                    _busy = int(_live.get("busy_slots") or 0)
+                    _ahead = _pos - 1 + _busy if _pos else _depth
+                    _est = wait_estimate(_live, ahead=_ahead)
+                    _state = (_live.get("state") or "").lower()
+                    _what = ("reading the prompt" if _state in ("reading", "prefill", "prefilling")
+                             else "generating" if _state == "generating" else "busy")
+                    _bits = [f"the local engine is {_what}"]
+                    if _ahead:
+                        _bits.append(f"{_ahead} ahead")
+                    if _est:
+                        _bits.append(f"~{_est}")
+                    _engine_reason = "waiting on the local engine — " + " · ".join(_bits) + ","
+        except Exception:  # a status line must never take the retry down
+            _engine_reason = ""
     if _reset:
         _live_reason = f"{_wait_reason.lower()} — resets in {_reset},"
+    elif _free_busy:
+        _live_reason = "the free model is busy —"
     else:
-        _live_reason = "the free model is busy —" if _free_busy else "waiting on provider —"
+        _live_reason = _engine_reason or "waiting on provider —"
     agent._emit_diagnostic_wait(
         f"⏳ {_live_reason} retrying in {wait_time:.0f}s (attempt {retry_count}/{max_retries})"
     )

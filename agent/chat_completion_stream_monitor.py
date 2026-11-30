@@ -233,6 +233,21 @@ class StreamingWaitMonitor:
         logger.info("Computer slept for %.0fs during a model request; the stall timer skips that time.", slept)
         self.agent._touch_activity(f"resumed after the computer slept for {int(slept)}s")
 
+    def _engine_wait_brief(self, phase: str):
+        """A short engine-aware activity line ("reading the prompt · 3 ahead · ~2 min").
+
+        The full notice is only rewritten once per silence; the activity string is what most
+        surfaces poll, so it carries the same facts between notices instead of the generic
+        "waiting for stream response (30s, first_chunk)".
+        """
+        try:
+            text = self._engine_wait_notice(phase, None, self.api_kwargs.get("model", "the engine"))
+        except Exception:
+            return None
+        if not text:
+            return None
+        return text.replace("⚙ ", "").strip()
+
     def _heartbeat(self, waiting_secs: int) -> None:
         """Gateway inactivity heartbeat: the start-to-first-chunk gap (thinking,
         local prefill) can exceed the gateway timeout. Withheld for a wedged inline call."""
@@ -246,14 +261,85 @@ class StreamingWaitMonitor:
             diag = getattr(getattr(self, "clients", None), "diag", None)
             phase = "post_chunk" if isinstance(diag, dict) and diag.get("first_chunk_at") else "first_chunk"
             if not self._mon.wait_notice.should_emit(phase, watchdog):
-                self.agent._touch_activity(f"waiting for stream response ({waiting_secs}s, {phase})")
+                brief = self._engine_wait_brief(phase) if phase == "first_chunk" else None
+                self.agent._touch_activity(brief or f"waiting for stream response ({waiting_secs}s, {phase})")
                 return
             self._mon.wait_notice_started_ts = self._mon.last_heartbeat
-            self.agent._emit_wait_notice(wn.wait_notice_text(
-                self.api_kwargs.get('model', 'the provider'), waiting_secs, phase, watchdog))
+            model = self.api_kwargs.get('model', 'the provider')
+            notice = self._engine_wait_notice(phase, watchdog, model) if phase == "first_chunk" else None
+            self.agent._emit_wait_notice(notice or wn.wait_notice_text(model, waiting_secs, phase, watchdog))
         else:
             # Chunks are flowing — keep the tracker fresh, leave the display alone.
-            self.agent._touch_activity(f"waiting for stream response ({waiting_secs}s, no chunks yet)")
+            brief = self._engine_wait_brief("first_chunk")
+            self.agent._touch_activity(brief or f"waiting for stream response ({waiting_secs}s, no chunks yet)")
+
+    def _engine_wait_notice(self, phase: str, watchdog, model: str):
+        """The first-chunk wait, said with the engine's own numbers, or None to fall back.
+
+        The stream's own prompt-progress chunks need the endpoint to advertise and honour
+        ``return_progress``; when they do not arrive, the 60 s heartbeat still has the engine's
+        ``/metrics`` and the clamp proxy's ``/queue`` (the same facts the plugin exposes).  This
+        turns them into the SAME ``⚙ processing prompt — N%`` shape the desktop parses, so a
+        chat waiting behind other requests is told its place and an estimate instead of just
+        "waiting for the first stream chunk".  Read-only and fail-open: any miss returns None.
+        """
+        try:
+            from agent.local_engine_state import engine_state, queue_view, queue_position, wait_estimate
+            base_url = getattr(self.agent, "base_url", "") or ""
+            api_key = getattr(self.agent, "api_key", "") or ""
+            session_id = getattr(self.agent, "session_id", "") or ""
+            live = engine_state(base_url, api_key)
+            if not live:
+                return None
+            view = queue_view(base_url)
+            position, depth = queue_position(view, session_id)
+            row = None
+            for candidate in (view or {}).get("reading") or []:
+                if session_id and candidate.get("session_id") == session_id:
+                    row = candidate
+                    break
+            busy = int(live.get("busy_slots") or 0)
+            ahead = position - 1 + busy if position else depth
+            remaining = None
+            reused = new = None
+            if row:
+                new = row.get("new_tokens")
+                try:
+                    if isinstance(new, int):
+                        processed = row.get("processed_tokens")
+                        processed = int(processed) if isinstance(processed, (int, float)) else 0
+                        remaining = max(0, new - processed)
+                    reused = row.get("reused_tokens")
+                except (TypeError, ValueError):
+                    remaining = None
+            estimate = wait_estimate(live, ahead=ahead, remaining_tokens=remaining)
+            pct = row.get("progress_pct") if row else None
+            state = (live.get("state") or "").lower()
+            if isinstance(pct, (int, float)):
+                head = f"⚙ processing prompt — {round(min(1.0, max(0.0, pct)) * 100)}%"
+            elif position:
+                # this chat is waiting; the engine is reading some other request's prompt
+                head = "⚙ processing prompt — the engine is reading another request's prompt"
+            elif state in ("reading", "prefill", "prefilling"):
+                head = "⚙ processing prompt"
+            elif state == "generating":
+                head = "⚙ generating"
+            else:
+                return None
+            tail = ""
+            if ahead:
+                tail += f" · {ahead} request{'s' if ahead != 1 else ''} ahead"
+            if estimate:
+                tail += f" · ~{estimate}"
+            if isinstance(reused, int) and isinstance(new, int) and (reused + new) > 0 and reused > 0:
+                tail += f" · {round(100 * reused / (reused + new))}% cached"
+            text = head + tail
+            if watchdog is not None:
+                label, remaining_s = watchdog
+                text += f" (auto-reconnect: {label} watchdog in {max(0, int(remaining_s))}s)"
+            return text
+        except Exception:  # the notice must never take the turn down
+            return None
 
     def _check_stream_lifetime(self) -> None:
         """Opt-in ``agent.stream_max_lifetime``: a stream that keeps sending chunks but never
